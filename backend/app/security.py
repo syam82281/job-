@@ -13,10 +13,17 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 def hash_password(password: str) -> str:
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password must not exceed 72 UTF-8 bytes")
     return pwd_context.hash(password)
 
 def verify_password(password: str, hashed: str) -> bool:
-    return pwd_context.verify(password, hashed)
+    if len(password.encode("utf-8")) > 72:
+        return False
+    try:
+        return pwd_context.verify(password, hashed)
+    except ValueError:
+        return False
 
 def create_access_token(user: User, source_application: str = "intelligence_index_search"):
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_expire_minutes)

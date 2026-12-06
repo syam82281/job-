@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+.db-rotation/
 node_modules/
 dist/
 build/

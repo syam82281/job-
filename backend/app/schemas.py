@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Literal
 
 Section = Literal["G", "V&T", "F"]
@@ -11,6 +11,7 @@ class LoginRequest(BaseModel):
 class RecordCreate(BaseModel):
     section: Section
     name: str = Field(min_length=1, max_length=250)
+    section_fields: dict[str, str] = Field(default_factory=dict)
     surname: str | None = Field(default=None, max_length=250)
     id_number: str | None = Field(default=None, max_length=120)
     application_number: str | None = Field(default=None, max_length=120)
@@ -60,6 +61,7 @@ class RecordCreate(BaseModel):
     ps_district: str | None = Field(default=None, max_length=120)
 
 class RecordUpdate(BaseModel):
+    section_fields: dict[str, str] = Field(default_factory=dict)
     name: str | None = Field(default=None, min_length=1, max_length=250)
     surname: str | None = Field(default=None, max_length=250)
     id_number: str | None = Field(default=None, max_length=120)
@@ -111,9 +113,16 @@ class RecordUpdate(BaseModel):
 
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=80)
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=16, max_length=72)
     role: Literal["admin", "section_user"] = "section_user"
     section: Section | None = None
+
+    @field_validator("password")
+    @classmethod
+    def password_must_fit_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must not exceed 72 UTF-8 bytes")
+        return value
 
 class UserOut(BaseModel):
     id: int

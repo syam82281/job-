@@ -6,10 +6,12 @@ services:
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-verification_master}
       MYSQL_USER: ${MYSQL_USER:-verification_app}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change_me}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_root_me}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
     volumes:
       - mysql_data:/var/lib/mysql
+    networks:
+      - data
     healthcheck:
       test: ["CMD-SHELL", 'mysqladmin ping -h 127.0.0.1 -u"$${MYSQL_USER}" -p"$${MYSQL_PASSWORD}" --silent' ]
       interval: 5s
@@ -21,11 +23,23 @@ services:
     container_name: verification-api
     restart: unless-stopped
     env_file: .env
+    environment:
+      APP_ENV: ${APP_ENV:-production}
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
+    networks:
+      - edge
+      - data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
 
   frontend:
     build: ./frontend
@@ -34,7 +48,14 @@ services:
     depends_on:
       - backend
     ports:
-      - "8080:80"
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8080}:80"
+    networks:
+      - edge
 
 volumes:
   mysql_data:
+
+networks:
+  edge:
+  data:
+    internal: true

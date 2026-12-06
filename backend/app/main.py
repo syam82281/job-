@@ -1,8 +1,11 @@
 import csv, io, json, re
+from zipfile import BadZipFile, ZipFile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect, or_, text
 from openpyxl import load_workbook
@@ -16,6 +19,180 @@ def iso_utc(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def normalize_vt_dob(value: str | None) -> tuple[str | None, int | None]:
+    if value is None or not value.strip():
+        return value, None
+    text_value = value.strip()
+    if re.fullmatch(r"\d{1,3}", text_value):
+        age = int(text_value)
+        if age < 1 or age > 120:
+            raise HTTPException(status_code=400, detail="Enter an age between 1 and 120, or enter a date of birth")
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        try:
+            birth_date = today.replace(year=today.year - age)
+        except ValueError:
+            birth_date = today.replace(year=today.year - age, day=28)
+        return birth_date.isoformat(), age
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2}", text_value):
+        day, month, year = map(int, text_value.split("/"))
+        year += 2000 if year <= datetime.now(ZoneInfo("Asia/Kolkata")).year % 100 else 1900
+        try:
+            return datetime(year, month, day).date().isoformat(), None
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Enter a valid date of birth")
+    for date_format in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text_value, date_format).date().isoformat(), None
+        except ValueError:
+            pass
+    raise HTTPException(status_code=400, detail="Enter date of birth as DD/MM/YYYY or enter age in years")
+
+def section_for_sheet(sheet_name: str) -> str | None:
+    normalized = re.sub(r"[^a-z0-9]", "", sheet_name.lower())
+    return {"g": "G", "vt": "V&T", "f": "F"}.get(normalized)
+
+def rows_from_worksheet(worksheet) -> list[dict]:
+    if (worksheet.max_row or 0) > 50001 or (worksheet.max_column or 0) > 200:
+        raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row or 200-column limit")
+    raw = list(worksheet.iter_rows(values_only=True))
+    if not raw:
+        return []
+    headers = [str(value).strip() if value is not None else "" for value in raw[0]]
+    return [dict(zip(headers, row)) for row in raw[1:] if any(value is not None for value in row)]
+
+def uploaded_dob(section: str, lower: dict) -> str | None:
+    dob = lower.get("dob") or lower.get("dateofbirth") or lower.get("birthdate") or lower.get("dobdateofbirth") or next((value for key, value in lower.items() if "dateofbirth" in key or key.startswith("dob") or "birthdate" in key), None)
+    if section != "V&T":
+        return str(dob) if dob is not None else None
+    age = lower.get("age") or lower.get("ageyears") or lower.get("ageasondate") or next((value for key, value in lower.items() if key.startswith("age")), None)
+    source = dob if dob not in (None, "") else age
+    if source in (None, ""):
+        return None
+    try:
+        normalized, _ = normalize_vt_dob(str(source))
+        return normalized
+    except HTTPException:
+        return str(source)
+
+def build_upload_preview(rows: list[dict], section: str, sheet_name: str = "") -> list[dict]:
+    preview_rows = []
+    for row_number, row in enumerate(rows, start=2):
+        clean = {str(key).strip(): (value.isoformat() if hasattr(value, "isoformat") else value) for key, value in row.items() if key is not None and str(key).strip()}
+        lower = {re.sub(r"[^a-z0-9]", "", key.lower()): value for key, value in clean.items()}
+        name = lower.get("name") or lower.get("fullname") or lower.get("personname") or lower.get("applicantname")
+        surname = lower.get("surname")
+        date_value = uploaded_dob(section, lower) or ""
+        age_value = lower.get("age") or lower.get("ageyears") or lower.get("ageasondate") or next((value for key, value in lower.items() if key.startswith("age")), None)
+        if section == "V&T" and age_value not in (None, "") and date_value:
+            clean["Calculated DOB from Age"] = date_value
+        app_number = lower.get("applicationnumber") or lower.get("applicationno") or lower.get("referenceno") or lower.get("referencenumber") or lower.get("idno") or lower.get("referenceidno") or next((value for key, value in lower.items() if key.startswith("referenceidno")), "")
+        preview_rows.append({
+            "row_number": row_number, "section": section, "sheet_name": sheet_name,
+            "name": str(name).strip() if name is not None else "", "surname": str(surname or ""),
+            "id_number": lower.get("aadharno") or lower.get("aadhaarno") or lower.get("idnumber") or (lower.get("idno") if section != "V&T" else None) or lower.get("idnum") or lower.get("identitynumber") or "",
+            "application_number": app_number or "", "dob": date_value or "",
+            "pod": lower.get("pod") or lower.get("pob") or lower.get("placeofbirth") or lower.get("pobplaceofbirth") or (lower.get("place") if section == "F" else "") or "",
+            "address_1": lower.get("address1") or lower.get("addressline1") or lower.get("address1present") or (lower.get("presentaddress") if section == "F" else "") or "",
+            "address_2": lower.get("address2") or lower.get("addressline2") or lower.get("address2permanent") or (lower.get("permanentaddress") if section == "F" else "") or "",
+            "advocate": lower.get("advocate") or lower.get("advocatename") or "",
+            "state": lower.get("state") or lower.get("statename") or "",
+            "district": lower.get("district") or lower.get("districtname") or (lower.get("psdistrict") if section == "F" else "") or "",
+            "parentage": lower.get("parentage") or "",
+            "phone_number": lower.get("mobilenumber") or lower.get("phno") or lower.get("phonenumber") or lower.get("phoneno") or lower.get("phone") or "",
+            "gender": lower.get("gender") or "", "crime_no_year": lower.get("crimenoyear") or lower.get("crimeno") or "",
+            "case_section": lower.get("section") or "", "police_station": lower.get("policestation") or lower.get("ps") or "",
+            "remarks": lower.get("remarks") or "", "adverse_info": lower.get("adverseinfo") or "", "section_fields": clean,
+            "status": "valid" if name is not None and str(name).strip() else "invalid",
+            "message": "Ready to upload" if name is not None and str(name).strip() else "Name is required",
+        })
+    return preview_rows
+
+def find_upload_update_target(db: Session, portal: str, section: str, row: dict):
+    lower = {re.sub(r"[^a-z0-9]", "", str(key).lower()): value for key, value in row.items() if key is not None}
+    if section == "V&T":
+        record_key = lower.get("idno") or lower.get("applicationnumber") or lower.get("applicationno") or lower.get("referenceno")
+    elif section == "F":
+        record_key = lower.get("referenceno") or lower.get("referencenumber") or lower.get("applicationnumber") or lower.get("applicationno") or lower.get("idno")
+    else:
+        record_key = lower.get("idnumber") or lower.get("identitynumber") or lower.get("idno")
+    given_name = lower.get("name") or lower.get("fullname") or lower.get("personname") or lower.get("applicantname")
+    surname = lower.get("surname")
+    incoming_names = {" ".join(str(value).split()).casefold() for value in (given_name, f"{surname or ''} {given_name or ''}") if value and str(value).strip()}
+    if not record_key or not incoming_names:
+        return None, "ID and name are required to match an existing record"
+    query = db.query(VerificationRecord).filter(
+        VerificationRecord.source_application == portal,
+        VerificationRecord.section == section,
+        VerificationRecord.is_deleted.is_(False),
+    )
+    if section == "G":
+        candidates = query.filter(VerificationRecord.id_number == str(record_key).strip()).all()
+    else:
+        candidates = query.filter(VerificationRecord.application_number == str(record_key).strip()).all()
+    matching = []
+    for record in candidates:
+        payload = record.payload or {}
+        stored_given = str(payload.get("Name") or payload.get("name") or "").strip()
+        stored_surname = str(payload.get("Surname") or payload.get("surname") or "").strip()
+        stored_names = {" ".join(value.split()).casefold() for value in (record.person_name or "", stored_given, f"{stored_surname} {stored_given}") if value and value.strip()}
+        if incoming_names & stored_names:
+            matching.append(record)
+    if len(matching) == 1:
+        return matching[0], None
+    if not matching:
+        return None, "No existing record matches both this ID and name"
+    return None, "More than one record matches this ID and name"
+
+def upload_update_values(section: str, lower: dict) -> dict:
+    def value(*keys):
+        for key in keys:
+            candidate = lower.get(re.sub(r"[^a-z0-9]", "", key.lower()))
+            if candidate is not None and str(candidate).strip():
+                return str(candidate).strip()
+        return None
+    updates = {}
+    aliases = {
+        "name": ("name", "fullname", "personname", "applicantname"), "surname": ("surname",),
+        "parentage": ("parentage",), "gender": ("gender",), "phone_number": ("phno", "phonenumber", "phoneno", "phone", "mobilenumber"),
+        "state": ("state", "statename"), "district": ("district", "districtname", "psdistrict"),
+        "remarks": ("remarks",), "adverse_info": ("adverseinfo",),
+        "address_1": ("address1", "addressline1", "address1present", "presentaddress"),
+        "address_2": ("address2", "addressline2", "address2permanent", "permanentaddress"),
+        "advocate": ("advocate", "advocatename"),
+    }
+    for field, keys in aliases.items():
+        if (found := value(*keys)) is not None:
+            updates[field] = found
+    if (found := value("dob", "dateofbirth", "birthdate", "dobdateofbirth")) is not None or section == "V&T":
+        normalized = uploaded_dob(section, lower)
+        if normalized:
+            updates["dob"] = normalized
+    if section == "G":
+        for field, keys in {"id_number": ("idnumber", "identitynumber", "idno"), "application_number": ("applicationnumber", "applicationno"), "pod": ("pod", "pob", "placeofbirth")}.items():
+            if (found := value(*keys)) is not None: updates[field] = found
+    elif section == "V&T":
+        for field, keys in {"application_number": ("idno", "applicationnumber", "applicationno"), "id_number": ("aadhaarno", "aadharno", "idnumber"), "pod": ("pob", "placeofbirth", "pod"), "nationality": ("nationality",)}.items():
+            if (found := value(*keys)) is not None: updates[field] = found
+    else:
+        for field, keys in {
+            "reference_no": ("referenceno", "referencenumber", "applicationnumber"), "f_section": ("section", "sectiondefault"),
+            "alias": ("alias",), "father_name": ("fathername",), "mother_name": ("mothername",),
+            "cr_no": ("crno",), "place": ("place",), "height": ("height",), "complexion": ("complexion",),
+            "education": ("education", "educationqualification"), "nationality": ("nationality",), "caste": ("caste",),
+            "occupation": ("occupation",), "present_address": ("presentaddress",), "permanent_address": ("permanentaddress",),
+            "ps1": ("ps1",), "ps2": ("ps2",), "passport_no": ("passportno",), "expiry_date": ("expirydate",),
+            "affiliation_1": ("affiliation1", "affiliations"), "associates": ("associates",),
+            "adverse_information": ("adverseinformation",), "ps_district": ("psdistrict",),
+        }.items():
+            if (found := value(*keys)) is not None: updates[field] = found
+        if (found := value("passportstatus")) is not None:
+            updates["section_fields"] = {"passport_type": found}
+        if (found := value("dateofbirth", "dob")) is not None: updates["dob"] = found
+        if (found := value("place", "pod")) is not None: updates["pod"] = found
+        if (found := value("presentaddress", "address1")) is not None: updates["address_1"] = found
+        if (found := value("permanentaddress", "address2")) is not None: updates["address_2"] = found
+    return updates
 
 def sync_section_record(db: Session, record: VerificationRecord):
     payload = record.payload or {}
@@ -88,6 +265,7 @@ def sync_section_record(db: Session, record: VerificationRecord):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.validate_security()
     Base.metadata.create_all(bind=engine)
     record_columns = {
         "id_number": "VARCHAR(120)",
@@ -97,6 +275,9 @@ async def lifespan(app: FastAPI):
         "address_2": "TEXT",
         "advocate": "VARCHAR(250)",
         "is_deleted": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "deletion_reason": "TEXT",
+        "deletion_request_status": "VARCHAR(20)",
+        "deletion_requested_by": "INTEGER",
     }
     existing_record_columns = {column["name"] for column in inspect(engine).get_columns("verification_records")}
     for column, column_type in record_columns.items():
@@ -132,16 +313,32 @@ async def lifespan(app: FastAPI):
         db.commit()
         admin = db.query(User).filter(User.username == settings.admin_username).first()
         if not admin:
-            if len(settings.secret_key) < 32 or settings.secret_key.startswith("development-only"):
-                print("WARNING: Set a strong SECRET_KEY before production deployment.")
+            if len(settings.admin_password) < 16:
+                raise RuntimeError("Set a unique ADMIN_PASSWORD of at least 16 characters before first startup")
             db.add(User(username=settings.admin_username, password_hash=hash_password(settings.admin_password), role="admin", section=None))
             db.commit()
+        elif not settings.is_production and any(value.lower() in {"admin@123", "change_me", "change_root_me", "change_this_database_password", "change_this_root_password"} for value in (settings.admin_password, settings.mysql_password, settings.mysql_root_password)):
+            print("WARNING: Replace the known administrator/database sample passwords before production use.")
     finally:
         db.close()
     yield
 
-app = FastAPI(title="Verification Management API", version="1.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="Verification Management API", version="1.0.0", lifespan=lifespan,
+              docs_url=None if settings.is_production else "/docs",
+              redoc_url=None if settings.is_production else "/redoc",
+              openapi_url=None if settings.is_production else "/openapi.json")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.trusted_host_list)
+app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=False,
+                   allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+                   allow_headers=["Authorization", "Content-Type"])
+
+@app.middleware("http")
+async def prevent_sensitive_api_caching(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 def log_activity(db: Session, user: User, action: str, detail: str = ""):
     db.add(ActivityLog(user_id=user.id, action=action, detail=detail))
@@ -172,8 +369,10 @@ def me(user: User = Depends(get_current_user), portal: str = Depends(get_current
 def change_password(old_password: str = Form(...), new_password: str = Form(...), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if not verify_password(old_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    if len(new_password) < 12:
-        raise HTTPException(status_code=400, detail="New password must be at least 12 characters")
+    if len(new_password) < 16:
+        raise HTTPException(status_code=400, detail="New password must be at least 16 characters")
+    if len(new_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="New password must not exceed 72 UTF-8 bytes")
     user.password_hash = hash_password(new_password)
     db.commit()
     log_activity(db, user, "password_changed")
@@ -186,6 +385,70 @@ def sections(user: User = Depends(get_current_user)):
 @app.get("/api/admin/users", response_model=list[UserOut])
 def list_users(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     return db.query(User).order_by(User.role.desc(), User.username).all()
+
+@app.get("/api/admin/deleted-records")
+def list_deleted_records(db: Session = Depends(get_db), admin: User = Depends(require_admin), portal: str = Depends(get_current_portal)):
+    records = db.query(VerificationRecord).filter(VerificationRecord.source_application == portal, VerificationRecord.is_deleted.is_(True)).order_by(VerificationRecord.id.desc()).all()
+    def external_number(record):
+        payload = record.payload or {}
+        normalized = {re.sub(r"[^a-z0-9]", "", str(k).lower()): v for k, v in payload.items()}
+        return record.application_number or record.id_number or next((str(normalized[k]) for k in ("htno", "idno", "referenceno", "referencenumber") if normalized.get(k)), "")
+    return [{"id": r.id, "section": r.section, "name": r.person_name or (r.payload or {}).get("name") or "", "user_number": external_number(r), "deletion_reason": r.deletion_reason or ""} for r in records]
+
+@app.post("/api/admin/deleted-records/{record_id}/restore")
+def restore_deleted_record(record_id: int, db: Session = Depends(get_db), admin: User = Depends(require_admin), portal: str = Depends(get_current_portal)):
+    record = db.get(VerificationRecord, record_id)
+    if not record or record.source_application != portal or not record.is_deleted:
+        raise HTTPException(status_code=404, detail="Deleted record not found")
+    record.is_deleted = False
+    record.deletion_reason = None
+    record.deletion_request_status = None
+    record.deletion_requested_by = None
+    db.commit()
+    log_activity(db, admin, "record_restored", f"record={record.id}; source={record.source_application}; section={record.section}")
+    return {"id": record.id, "message": "Record restored"}
+
+@app.get("/api/admin/deletion-requests")
+def list_deletion_requests(db: Session = Depends(get_db), admin: User = Depends(require_admin), portal: str = Depends(get_current_portal)):
+    records = db.query(VerificationRecord).filter(VerificationRecord.source_application == portal, VerificationRecord.is_deleted.is_(False), VerificationRecord.deletion_request_status == "pending").order_by(VerificationRecord.id.desc()).all()
+    return [{"id": r.id, "section": r.section, "name": r.person_name or (r.payload or {}).get("name") or "", "user_number": r.application_number or r.id_number or "", "reason": r.deletion_reason or "", "requested_by": r.deletion_requested_by} for r in records]
+
+@app.post("/api/records/{record_id}/deletion-request")
+def request_record_deletion(record_id: int, reason: str = Query(..., min_length=3, max_length=1000), db: Session = Depends(get_db), user: User = Depends(get_current_user), portal: str = Depends(get_current_portal)):
+    record = db.get(VerificationRecord, record_id)
+    if not record or record.is_deleted or record.source_application != portal:
+        raise HTTPException(status_code=404, detail="Record not found")
+    if user.role == "admin":
+        raise HTTPException(status_code=400, detail="Admins can delete records directly")
+    if user.section != record.section:
+        raise HTTPException(status_code=404, detail="Record not found")
+    if record.section != "V&T" and record.uploaded_by != user.id:
+        raise HTTPException(status_code=403, detail="You can request deletion only for records you added")
+    if record.deletion_request_status == "pending":
+        raise HTTPException(status_code=409, detail="A deletion request is already pending")
+    record.deletion_reason = reason.strip()
+    record.deletion_request_status = "pending"
+    record.deletion_requested_by = user.id
+    db.commit()
+    log_activity(db, user, "record_deletion_requested", f"record={record.id}; reason={record.deletion_reason}")
+    return {"id": record.id, "message": "Deletion request sent to an administrator"}
+
+@app.post("/api/admin/deletion-requests/{record_id}/{decision}")
+def decide_deletion_request(record_id: int, decision: str, db: Session = Depends(get_db), admin: User = Depends(require_admin), portal: str = Depends(get_current_portal)):
+    if decision not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="Decision must be approve or reject")
+    record = db.get(VerificationRecord, record_id)
+    if not record or record.source_application != portal or record.is_deleted or record.deletion_request_status != "pending":
+        raise HTTPException(status_code=404, detail="Pending deletion request not found")
+    if decision == "approve":
+        record.is_deleted = True
+        record.deletion_request_status = "approved"
+        log_activity(db, admin, "record_deletion_approved", f"record={record.id}; reason={record.deletion_reason}")
+    else:
+        record.deletion_request_status = "rejected"
+        log_activity(db, admin, "record_deletion_rejected", f"record={record.id}; reason={record.deletion_reason}")
+    db.commit()
+    return {"id": record.id, "message": "Deletion request approved" if decision == "approve" else "Deletion request rejected"}
 
 @app.post("/api/admin/users", response_model=UserOut)
 def create_user(body: UserCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
@@ -227,6 +490,9 @@ async def upload_data(
     section: str = Form(...),
     source_application: str = Form(...),
     preview_only: bool = Form(False),
+    preview_all_sheets: bool = Form(False),
+    upload_mode: str = Form("add"),
+    sheet_name: str | None = Form(None),
     overrides: str = Form("{}"),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -234,30 +500,83 @@ async def upload_data(
     portal: str = Depends(get_current_portal)
 ):
     check_section_access(user, section)
+    if upload_mode not in ("add", "update"):
+        raise HTTPException(status_code=400, detail="Upload mode must be add or update")
     if source_application != "intelligence_index_search":
         raise HTTPException(status_code=400, detail="Invalid source application")
     if source_application != portal:
         raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
-    content = await file.read()
-    if len(content) > settings.max_upload_mb * 1024 * 1024:
-        raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB limit")
-    filename = file.filename or "upload"
+    max_upload_bytes = settings.max_upload_mb * 1024 * 1024
+    content_buffer = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        if len(content_buffer) + len(chunk) > max_upload_bytes:
+            raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB limit")
+        content_buffer.extend(chunk)
+    await file.close()
+    content = bytes(content_buffer)
+    filename = (file.filename or "upload").replace("\\", "/").rsplit("/", 1)[-1][:255]
+    rows_by_section: dict[str, tuple[str, list[dict]]] = {}
     try:
         if filename.lower().endswith(".csv"):
             text = content.decode("utf-8-sig")
-            rows = list(csv.DictReader(io.StringIO(text)))
+            reader = csv.DictReader(io.StringIO(text))
+            if len(reader.fieldnames or []) > 200:
+                raise HTTPException(status_code=413, detail="CSV exceeds the 200-column limit")
+            rows = []
+            for row in reader:
+                if len(rows) >= 50000:
+                    raise HTTPException(status_code=413, detail="CSV exceeds the 50,000-row limit")
+                rows.append(row)
         elif filename.lower().endswith(".xlsx"):
+            with ZipFile(io.BytesIO(content)) as archive:
+                members = archive.infolist()
+                if len(members) > 1000 or sum(member.file_size for member in members) > 100 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Spreadsheet expands beyond the allowed size")
             wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-            ws = wb.active
-            raw = list(ws.iter_rows(values_only=True))
-            if not raw: rows = []
+            if preview_all_sheets and preview_only:
+                for ws in wb.worksheets:
+                    sheet_section = section_for_sheet(ws.title)
+                    if sheet_section:
+                        rows_by_section[sheet_section] = (ws.title, rows_from_worksheet(ws))
+                rows = [] if rows_by_section else rows_from_worksheet(wb.active)
             else:
-                headers = [str(x).strip() if x is not None else "" for x in raw[0]]
-                rows = [dict(zip(headers, row)) for row in raw[1:] if any(v is not None for v in row)]
+                if sheet_name:
+                    if sheet_name not in wb.sheetnames or section_for_sheet(sheet_name) != section:
+                        raise HTTPException(status_code=400, detail="Selected worksheet does not match the chosen section")
+                    ws = wb[sheet_name]
+                else:
+                    ws = next((candidate for candidate in wb.worksheets if section_for_sheet(candidate.title) == section), wb.active)
+                rows = rows_from_worksheet(ws)
+            wb.close()
         else:
             raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="CSV must be UTF-8 encoded")
+    except BadZipFile:
+        raise HTTPException(status_code=400, detail="The XLSX file is invalid or damaged")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read the uploaded file")
+    if preview_all_sheets and preview_only and rows_by_section:
+        all_preview_rows = []
+        sheets = []
+        for sheet_section, (sheet_title, sheet_rows) in rows_by_section.items():
+            if not sheet_rows:
+                continue
+            section_preview = build_upload_preview(sheet_rows, sheet_section, sheet_title)
+            if upload_mode == "update":
+                for preview_row in section_preview:
+                    match, reason = find_upload_update_target(db, portal, sheet_section, preview_row["section_fields"])
+                    preview_row["update_match_status"] = "Matched" if match else reason
+                    preview_row["matched_record_id"] = match.id if match else None
+            all_preview_rows.extend(section_preview)
+            sheets.append({"section": sheet_section, "sheet_name": sheet_title, "total_rows": len(sheet_rows), "valid_rows": sum(row["status"] == "valid" for row in section_preview), "failed_rows": sum(row["status"] == "invalid" for row in section_preview)})
+        if not all_preview_rows:
+            raise HTTPException(status_code=400, detail="The workbook sheets have no data rows")
+        if upload_mode == "update":
+            return {"preview": True, "all_sheets": True, "sheets": sheets, "total_rows": len(all_preview_rows), "valid_rows": sum(bool(row.get("matched_record_id")) for row in all_preview_rows), "failed_rows": sum(not row.get("matched_record_id") for row in all_preview_rows), "row_results": all_preview_rows}
+        return {"preview": True, "all_sheets": True, "sheets": sheets, "total_rows": len(all_preview_rows), "valid_rows": sum(row["status"] == "valid" for row in all_preview_rows), "failed_rows": sum(row["status"] == "invalid" for row in all_preview_rows), "row_results": all_preview_rows}
     if not rows:
         raise HTTPException(status_code=400, detail="No data rows found in the uploaded file")
     if not any(str(k).strip() for k in rows[0].keys()):
@@ -276,7 +595,7 @@ async def upload_data(
                 "id_number": "Aadhaar No", "application_number": "ID NO", "dob": "DOB (Date of Birth)",
                 "pod": "POB (Place of Birth)", "address_1": "Address-1 (Present)",
                 "address_2": "Address-2 (Permanent)", "surname": "Surname", "parentage": "Parentage",
-                "phone_number": "Phone Number", "gender": "Gender", "crime_no_year": "Crime No & Year",
+                "phone_number": "Phone Number", "gender": "Gender", "nationality": "Nationality", "crime_no_year": "Crime No & Year",
                 "case_section": "Section", "police_station": "Police Station", "remarks": "Remarks",
                 "adverse_info": "Adverse Info",
             })
@@ -291,7 +610,7 @@ async def upload_data(
                 "complexion": "Complexion", "education": "Education", "nationality": "Nationality",
                 "caste": "Caste", "occupation": "Occupation", "present_address": "Present Address",
                 "permanent_address": "Permanent Address", "ps1": "PS1", "ps2": "PS2",
-                "passport_no": "Passport No", "expiry_date": "Expiry Date", "affiliation_1": "Affiliation 1",
+                "passport_type": "Passport status", "passport_no": "Passport No", "expiry_date": "Expiry Date", "affiliation_1": "Affiliation 1",
                 "associates": "Associates", "adverse_information": "Adverse Information",
                 "ps_district": "PS District", "phone_number": "Phone Number",
             })
@@ -301,38 +620,53 @@ async def upload_data(
                 row.update({column_names[key]: value for key, value in edits.items() if key in column_names})
 
     if preview_only:
-        preview_rows = []
+        preview_rows = build_upload_preview(rows, section)
+        if upload_mode == "update":
+            for preview_row in preview_rows:
+                match, reason = find_upload_update_target(db, portal, section, preview_row["section_fields"])
+                preview_row["update_match_status"] = "Matched" if match else reason
+                preview_row["matched_record_id"] = match.id if match else None
+            return {"preview": True, "total_rows": len(rows), "valid_rows": sum(bool(row.get("matched_record_id")) for row in preview_rows), "failed_rows": sum(not row.get("matched_record_id") for row in preview_rows), "row_results": preview_rows}
+        return {"preview": True, "total_rows": len(rows), "valid_rows": sum(row["status"] == "valid" for row in preview_rows), "failed_rows": sum(row["status"] == "invalid" for row in preview_rows), "row_results": preview_rows}
+
+    if upload_mode == "update":
+        batch = UploadBatch(filename=filename, section=section, source_application=source_application, total_rows=len(rows), uploaded_by=user.id, status="processing")
+        db.add(batch); db.commit(); db.refresh(batch)
+        successful = 0
+        row_results = []
         for row_number, row in enumerate(rows, start=2):
             clean = {str(k).strip(): (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in row.items() if k is not None and str(k).strip()}
-            lower = {re.sub(r"[^a-z0-9]", "", k.lower()): v for k, v in clean.items()}
-            name = lower.get("name") or lower.get("personname") or lower.get("applicantname")
-            surname = lower.get("surname")
-            preview_rows.append({
-                "row_number": row_number,
-                "name": str(name).strip() if name is not None else "",
-                "surname": str(surname or ""),
-                "id_number": lower.get("aadharno") or lower.get("aadhaarno") or lower.get("idnumber") or (lower.get("idno") if section != "V&T" else None) or lower.get("idnum") or lower.get("identitynumber") or "",
-                "application_number": lower.get("applicationnumber") or lower.get("applicationno") or lower.get("referenceno") or lower.get("referencenumber") or lower.get("idno") or "",
-                "dob": lower.get("dob") or lower.get("dateofbirth") or lower.get("birthdate") or lower.get("dobdateofbirth") or "",
-                "pod": lower.get("pod") or lower.get("pob") or lower.get("placeofbirth") or lower.get("pobplaceofbirth") or (lower.get("place") if section == "F" else "") or "",
-                "address_1": lower.get("address1") or lower.get("addressline1") or lower.get("address1present") or (lower.get("presentaddress") if section == "F" else "") or "",
-                "address_2": lower.get("address2") or lower.get("addressline2") or lower.get("address2permanent") or (lower.get("permanentaddress") if section == "F" else "") or "",
-                "advocate": lower.get("advocate") or lower.get("advocatename") or "",
-                "state": lower.get("state") or lower.get("statename") or "",
-                "district": lower.get("district") or lower.get("districtname") or (lower.get("psdistrict") if section == "F" else "") or "",
-                "parentage": lower.get("parentage") or "",
-                "phone_number": lower.get("phno") or lower.get("phonenumber") or lower.get("phoneno") or lower.get("phone") or "",
-                "gender": lower.get("gender") or "",
-                "crime_no_year": lower.get("crimenoyear") or lower.get("crimeno") or "",
-                "case_section": lower.get("section") or "",
-                "police_station": lower.get("policestation") or lower.get("ps") or "",
-                "remarks": lower.get("remarks") or "",
-                "adverse_info": lower.get("adverseinfo") or "",
-                "section_fields": clean,
-                "status": "valid" if name is not None and str(name).strip() else "invalid",
-                "message": "Ready to upload" if name is not None and str(name).strip() else "Name is required",
-            })
-        return {"preview": True, "total_rows": len(rows), "valid_rows": sum(r["status"] == "valid" for r in preview_rows), "failed_rows": sum(r["status"] == "invalid" for r in preview_rows), "row_results": preview_rows}
+            lower = {re.sub(r"[^a-z0-9]", "", str(k).lower()): v for k, v in clean.items()}
+            match, reason = find_upload_update_target(db, portal, section, clean)
+            if not match:
+                row_results.append({"row_number": row_number, "section": section, "status": "invalid", "message": reason, "update_match_status": reason})
+                continue
+            updates = upload_update_values(section, lower)
+            try:
+                update_record(match.id, RecordUpdate(**updates), db, user)
+                record = db.get(VerificationRecord, match.id)
+                payload = dict(record.payload or {})
+                ignored = {"name", "surname", "idno", "idnumber", "identitynumber", "applicationnumber", "applicationno", "referenceno", "referencenumber", "dob", "dateofbirth", "birthdate", "dobdateofbirth", "age", "ageyears", "ageasondate"}
+                for key, value in clean.items():
+                    normalized_key = re.sub(r"[^a-z0-9]", "", key.lower())
+                    if str(value).strip() and normalized_key not in ignored:
+                        payload[key] = value
+                if section == "V&T" and updates.get("dob"):
+                    payload["DOB (Date of Birth)"] = updates["dob"]
+                record.payload = payload
+                sync_section_record(db, record)
+                db.commit()
+                successful += 1
+                row_results.append({"id": record.id, "section": section, "row_number": row_number, "name": record.person_name, "application_number": record.application_number, "id_number": record.id_number, "dob": record.dob, "status": "valid", "message": "Existing record updated", "update_match_status": "Updated"})
+            except HTTPException as exc:
+                db.rollback()
+                row_results.append({"row_number": row_number, "section": section, "status": "invalid", "message": str(exc.detail), "update_match_status": str(exc.detail)})
+        batch.successful_rows = successful
+        batch.failed_rows = batch.total_rows - successful
+        batch.status = "completed"
+        db.commit()
+        log_activity(db, user, "records_bulk_updated", f"{filename}; section={section}; rows={successful}")
+        return {"batch_id": batch.id, "filename": filename, "total_rows": batch.total_rows, "successful_rows": successful, "failed_rows": batch.failed_rows, "status": batch.status, "row_results": row_results}
 
     batch = UploadBatch(filename=filename, section=section, source_application=source_application, total_rows=len(rows), uploaded_by=user.id, status="processing")
     db.add(batch); db.commit(); db.refresh(batch)
@@ -343,13 +677,13 @@ async def upload_data(
         lower = {re.sub(r"[^a-z0-9]", "", k.lower()): v for k, v in clean.items()}
         state = lower.get("state") or lower.get("statename")
         district = lower.get("district") or lower.get("districtname") or (lower.get("psdistrict") if section == "F" else None)
-        app_no = lower.get("applicationnumber") or lower.get("applicationno") or lower.get("referenceno") or lower.get("referencenumber") or lower.get("idno")
-        name = lower.get("name") or lower.get("personname") or lower.get("applicantname")
+        app_no = lower.get("applicationnumber") or lower.get("applicationno") or lower.get("referenceno") or lower.get("referencenumber") or lower.get("idno") or lower.get("referenceidno") or next((value for key, value in lower.items() if key.startswith("referenceidno")), None)
+        name = lower.get("name") or lower.get("fullname") or lower.get("personname") or lower.get("applicantname")
         surname = lower.get("surname")
         if surname and name:
             name = f"{surname} {name}"
         id_number = lower.get("aadharno") or lower.get("aadhaarno") or lower.get("idnumber") or (lower.get("idno") if section != "V&T" else None) or lower.get("idnum") or lower.get("identitynumber")
-        dob = lower.get("dob") or lower.get("dateofbirth") or lower.get("birthdate") or lower.get("dobdateofbirth")
+        dob = uploaded_dob(section, lower)
         pod = lower.get("pod") or lower.get("pob") or lower.get("placeofbirth") or lower.get("pobplaceofbirth") or (lower.get("place") if section == "F" else None)
         address_1 = lower.get("address1") or lower.get("addressline1") or (lower.get("presentaddress") if section == "F" else None)
         address_2 = lower.get("address2") or lower.get("addressline2") or (lower.get("permanentaddress") if section == "F" else None)
@@ -414,11 +748,17 @@ async def upload_data(
 @app.post("/api/records")
 def create_record(body: RecordCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user), portal: str = Depends(get_current_portal)):
     check_section_access(user, body.section)
+    dob_value = body.dob
+    vt_age = None
+    if body.section == "V&T":
+        if not body.nationality or not body.nationality.strip():
+            raise HTTPException(status_code=400, detail="Nationality is required for V&T records")
+        dob_value, vt_age = normalize_vt_dob(body.dob)
     payload = {
         "ID Number": body.id_number,
         "Application Number": body.application_number,
         "Name": body.name,
-        ("DOB (Date of Birth)" if body.section == "V&T" else "DOB"): body.dob,
+        ("DOB (Date of Birth)" if body.section == "V&T" else "DOB"): dob_value,
         ("POB (Place of Birth)" if body.section == "V&T" else "POD"): body.pod,
         "Address 1": body.address_1,
         "Address 2": body.address_2,
@@ -439,7 +779,10 @@ def create_record(body: RecordCreate, db: Session = Depends(get_db), user: User 
             "Police Station": body.police_station,
             "Remarks": body.remarks,
             "Adverse Info": body.adverse_info,
+            "Nationality": body.nationality,
         })
+        if vt_age is not None:
+            payload["Age at entry"] = str(vt_age)
     if body.section == "F":
         payload.update({
             "Section": body.f_section, "Reference No.": body.reference_no or body.application_number,
@@ -457,13 +800,14 @@ def create_record(body: RecordCreate, db: Session = Depends(get_db), user: User 
             "PS District": body.ps_district, "State": body.state, "Remarks": body.remarks,
             "Phone Number": body.phone_number,
         })
+    payload.update({str(key): value for key, value in body.section_fields.items() if value is not None and str(value).strip()})
     record = VerificationRecord(
         source_application=portal,
         section=body.section,
         application_number=(body.reference_no or body.application_number) if body.section == "F" else body.application_number,
         person_name=f"{body.surname.strip()} {body.name.strip()}" if body.section in ("V&T", "F") and body.surname and body.surname.strip() else body.name.strip(),
-        id_number=body.id_number,
-        dob=body.dob,
+        id_number=body.id_number or body.section_fields.get("id_number"),
+        dob=dob_value,
         pod=(body.place or body.pod) if body.section == "F" else body.pod,
         address_1=(body.present_address or body.address_1) if body.section == "F" else body.address_1,
         address_2=(body.permanent_address or body.address_2) if body.section == "F" else body.address_2,
@@ -495,18 +839,27 @@ def create_record(body: RecordCreate, db: Session = Depends(get_db), user: User 
     return {"id": record.id, "id_number": record.id_number, "application_number": record.application_number, "generated_id_number": generated_id_number, "source_application": record.source_application, "section": record.section, "message": "Record saved"}
 
 @app.patch("/api/records/{record_id}")
-def update_record(record_id: int, body: RecordUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def update_record(record_id: int, body: RecordUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user), portal: str = Depends(get_current_portal)):
     record = db.get(VerificationRecord, record_id)
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
-    if record.is_deleted:
+    if record.is_deleted or record.source_application != portal:
         raise HTTPException(status_code=404, detail="Record not found")
-    if record.section == "V&T":
-        if user.section != "V&T":
-            raise HTTPException(status_code=403, detail="Only V&T section users can change V&T records")
-    elif user.role != "admin" and record.uploaded_by != user.id:
-        raise HTTPException(status_code=403, detail="You can edit only records you added")
+    if user.role != "admin":
+        if user.section != record.section:
+            raise HTTPException(status_code=404, detail="Record not found")
+        if record.section != "V&T" and record.uploaded_by != user.id:
+            raise HTTPException(status_code=403, detail="You can edit only records you added")
     updates = body.model_dump(exclude_unset=True)
+    section_fields = updates.pop("section_fields", {})
+    if record.section == "V&T" and "dob" in updates:
+        updates["dob"], vt_age = normalize_vt_dob(updates["dob"])
+        if vt_age is None:
+            (record.payload or {}).pop("Age at entry", None)
+        else:
+            record.payload = {**(record.payload or {}), "Age at entry": str(vt_age)}
+    if record.section == "V&T" and "nationality" in updates and (updates["nationality"] is None or not updates["nationality"].strip()):
+        raise HTTPException(status_code=400, detail="Nationality is required for V&T records")
     if "name" in updates and (updates["name"] is None or not updates["name"].strip()):
         raise HTTPException(status_code=400, detail="Name cannot be blank")
     field_map = {"name": "person_name", "reference_no": "application_number"}
@@ -553,6 +906,7 @@ def update_record(record_id: int, body: RecordUpdate, db: Session = Depends(get_
             continue
         setattr(record, field_map.get(key, key), value)
         payload[payload_keys[key]] = value
+    payload.update({str(key): value for key, value in section_fields.items() if value is not None})
     record.payload = payload
     sync_section_record(db, record)
     db.commit()
@@ -560,18 +914,16 @@ def update_record(record_id: int, body: RecordUpdate, db: Session = Depends(get_
     return {"id": record.id, "message": "Record updated"}
 
 @app.delete("/api/records/{record_id}")
-def delete_record(record_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def delete_record(record_id: int, reason: str = Query(..., min_length=3, max_length=1000), db: Session = Depends(get_db), user: User = Depends(get_current_user), portal: str = Depends(get_current_portal)):
     record = db.get(VerificationRecord, record_id)
-    if not record or record.is_deleted:
+    if not record or record.is_deleted or record.source_application != portal:
         raise HTTPException(status_code=404, detail="Record not found")
-    if record.section == "V&T":
-        if user.section != "V&T":
-            raise HTTPException(status_code=403, detail="Only V&T section users can change V&T records")
-    elif user.role != "admin" and record.uploaded_by != user.id:
-        raise HTTPException(status_code=403, detail="You can delete only records you added")
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only an administrator can complete deletion. Submit a deletion request for approval.")
     record.is_deleted = True
+    record.deletion_reason = reason.strip()
     db.commit()
-    log_activity(db, user, "record_deleted", f"record={record.id}; source={record.source_application}; section={record.section}")
+    log_activity(db, user, "record_deleted", f"record={record.id}; source={record.source_application}; section={record.section}; reason={record.deletion_reason}")
     return {"id": record.id, "message": "Record deleted"}
 
 @app.get("/api/uploads")
@@ -600,9 +952,10 @@ def search_records(
 ):
     if source_application and source_application != "intelligence_index_search":
         raise HTTPException(status_code=400, detail="Invalid source application")
-    query = db.query(VerificationRecord).filter(VerificationRecord.is_deleted.is_(False))
-    if source_application:
-        query = query.filter(VerificationRecord.source_application == source_application)
+    query = db.query(VerificationRecord).filter(
+        VerificationRecord.is_deleted.is_(False),
+        VerificationRecord.source_application == portal,
+    )
     if section:
         if section not in SECTIONS:
             raise HTTPException(status_code=400, detail="Unknown section")
@@ -621,6 +974,9 @@ def search_records(
                 "Height", "Complexion", "Education", "Nationality", "Caste", "Occupation",
                 "Present Address", "Permanent Address", "PS1", "PS2", "Passport No", "Expiry Date",
                 "Affiliation 1", "Associates", "Adverse Information", "PS District", "Phone Number",
+                "seat", "spouse_details", "other_identity_details", "age", "passport_type",
+                "new_passport_details", "loc_rcn_bcn_details", "affiliations", "known_agents", "nsa",
+                "references", "previous_detention", "rowdy_sheet",
             )
             query = query.filter(or_(
                 VerificationRecord.person_name.ilike(like),
@@ -650,6 +1006,8 @@ def get_record(record_id: int, db: Session = Depends(get_db), user: User = Depen
     record = db.get(VerificationRecord, record_id)
     if not record or record.is_deleted: raise HTTPException(status_code=404, detail="Record not found")
     if record.source_application != portal:
+        raise HTTPException(status_code=404, detail="Record not found")
+    if user.role != "admin" and user.section != record.section:
         raise HTTPException(status_code=404, detail="Record not found")
     uploader = db.get(User, record.uploaded_by) if record.uploaded_by else None
     return {"id": record.id, "source_application": record.source_application, "section": record.section, "name": record.person_name, "application_number": record.application_number, "id_number": record.id_number, "dob": record.dob, "pod": record.pod, "address_1": record.address_1, "address_2": record.address_2, "advocate": record.advocate, "state": record.state, "district": record.district, "payload": record.payload, "uploaded_by": record.uploaded_by, "created_by": uploader.username if uploader else None, "created_at": iso_utc(record.created_at)}
