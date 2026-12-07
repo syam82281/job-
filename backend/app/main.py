@@ -11,7 +11,7 @@ from sqlalchemy import inspect, or_, text
 from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
-from .models import User, VerificationRecord, UploadBatch, ActivityLog, VtSectionRecord, GSectionRecord, FSectionRecord, SECTIONS
+from .models import User, VerificationRecord, UploadBatch, ActivityLog, VtSectionRecord, GSectionRecord, FSectionRecord, FDistrictInputRecord, SECTIONS
 from .schemas import LoginRequest, RecordCreate, RecordUpdate, UserCreate, UserOut, TokenOut
 from .security import hash_password, verify_password, create_access_token, get_current_user, get_current_portal, require_admin, check_section_access
 
@@ -60,6 +60,126 @@ def rows_from_worksheet(worksheet) -> list[dict]:
         return []
     headers = [str(value).strip() if value is not None else "" for value in raw[0]]
     return [dict(zip(headers, row)) for row in raw[1:] if any(value is not None for value in row)]
+
+DISTRICT_INPUT_FIELDS = {
+    "serial_number": ("srno", "serialnumber"),
+    "dphq_id_name": ("dphqidname",),
+    "police_station": ("policestation",),
+    "file_number": ("filenumber",),
+    "pv_request_id": ("pvrequestid",),
+    "applicant_name": ("applicantname",),
+    "gender": ("gender",),
+    "date_of_birth": ("dateofbirth", "dob"),
+    "place_of_birth": ("placeofbirth", "pob"),
+    "spouse_name": ("spousename",),
+    "father_name": ("fathersname", "fathername"),
+    "pv_initiation_date": ("pvinitiationdate",),
+    "pv_request_status": ("pvrequeststatus",),
+    "verification_address": ("verificationaddress",),
+    "permanent_address": ("permanentaddress",),
+    "pv_sequence_no": ("pvsequenceno",),
+    "email_id": ("emailid", "email"),
+    "phone_no": ("phoneno", "phonenumber", "phone"),
+}
+
+def normalized_header(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+
+def spreadsheet_value(value) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "isoformat"):
+        return value.date().isoformat() if isinstance(value, datetime) else value.isoformat()
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[dict]]:
+    raw_rows: list[list] = []
+    if filename.lower().endswith(".xls"):
+        try:
+            import xlrd
+        except ImportError:
+            raise HTTPException(status_code=500, detail="Legacy .xls support is unavailable; install the xlrd package")
+        try:
+            workbook = xlrd.open_workbook(file_contents=content, on_demand=True)
+            sheet = workbook.sheet_by_index(0)
+            if sheet.nrows > 50001 or sheet.ncols > 200:
+                raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row or 200-column limit")
+            for row_index in range(sheet.nrows):
+                row = []
+                for col_index in range(sheet.ncols):
+                    cell = sheet.cell(row_index, col_index)
+                    value = cell.value
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            value = xlrd.xldate.xldate_as_datetime(value, workbook.datemode)
+                        except (ValueError, OverflowError):
+                            pass
+                    row.append(value)
+                raw_rows.append(row)
+            workbook.release_resources()
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not read the .xls workbook")
+    else:
+        try:
+            with ZipFile(io.BytesIO(content)) as archive:
+                members = archive.infolist()
+                if len(members) > 1000 or sum(member.file_size for member in members) > 100 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Spreadsheet expands beyond the allowed size")
+            workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            sheet = workbook.active
+            if (sheet.max_row or 0) > 50001 or (sheet.max_column or 0) > 200:
+                workbook.close()
+                raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row or 200-column limit")
+            raw_rows = [list(row) for row in sheet.iter_rows(values_only=True)]
+            workbook.close()
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not read the .xlsx workbook")
+
+    canonical_names = {alias for aliases in DISTRICT_INPUT_FIELDS.values() for alias in aliases}
+    header_index = None
+    for index, row in enumerate(raw_rows[:100]):
+        normalized = {normalized_header(value) for value in row if value not in (None, "")}
+        if "applicantname" in normalized and "pvrequestid" in normalized and len(normalized & canonical_names) >= 8:
+            header_index = index
+            break
+    if header_index is None:
+        raise HTTPException(status_code=400, detail="Could not find the District Input header row. Include Applicant Name, PV Request ID, and the report columns.")
+
+    metadata = {"report_title": None, "generated_on": None, "office_name": None, "reporting_period": None, "generated_by": None}
+    for row in raw_rows[:header_index]:
+        line = " ".join(spreadsheet_value(value) for value in row if value not in (None, "")).strip(" ,")
+        lower = line.lower()
+        if "police verification" in lower and "report" in lower:
+            metadata["report_title"] = line
+        elif "generated on" in lower:
+            metadata["generated_on"] = re.sub(r"(?i)^.*?generated\s*on\s*:?\s*", "", line).strip()
+        elif "reporting period" in lower:
+            metadata["reporting_period"] = re.sub(r"(?i)^.*?reporting\s*period\s*:?\s*", "", line).strip()
+        elif "generated by" in lower:
+            metadata["generated_by"] = re.sub(r"(?i)^.*?generated\s*by\s*:?\s*", "", line).strip()
+        elif "dphq" in lower or "sp office" in lower:
+            metadata["office_name"] = line
+
+    headers = [spreadsheet_value(value) for value in raw_rows[header_index]]
+    rows = []
+    for row in raw_rows[header_index + 1:]:
+        if not any(value not in (None, "") for value in row):
+            continue
+        clean = {headers[index]: spreadsheet_value(row[index]) for index in range(min(len(headers), len(row))) if headers[index]}
+        lower = {normalized_header(key): value for key, value in clean.items()}
+        values = {}
+        for field_name, aliases in DISTRICT_INPUT_FIELDS.items():
+            values[field_name] = next((lower[alias] for alias in aliases if lower.get(alias)), "")
+        rows.append({**values, "payload": clean, "status": "valid" if values["applicant_name"] else "invalid"})
+        if len(rows) > 50000:
+            raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row limit")
+    return metadata, rows
 
 def uploaded_dob(section: str, lower: dict) -> str | None:
     dob = lower.get("dob") or lower.get("dateofbirth") or lower.get("birthdate") or lower.get("dobdateofbirth") or next((value for key, value in lower.items() if "dateofbirth" in key or key.startswith("dob") or "birthdate" in key), None)
@@ -216,50 +336,58 @@ def sync_section_record(db: Session, record: VerificationRecord):
             gender=value("gender"),
             dob=value("dobdateofbirth", "dateofbirth", "dob", fallback=record.dob),
             pob=value("pobplaceofbirth", "placeofbirth", "pob", fallback=record.pod),
-            aadhaar_no=record.id_number or value("aadharno", "aadhaarno", "idnumber"),
+            aadhaar_number=record.id_number or value("aadharno", "aadhaarno", "idnumber"),
+            nationality=value("nationality"),
             address_1=record.address_1 or value("address1present", "address1"),
             address_2=record.address_2 or value("address2permanent", "address2"),
-            crime_no_year=value("crimenoyear", "crimeno"),
-            police_station=value("policestation", "ps"),
-            case_section=value("section", "casesection"),
             adverse_info=value("adverseinfo"),
             remarks=value("remarks"),
             extra_fields=payload,
         ))
     elif record.section == "G":
         db.merge(GSectionRecord(
-            record_id=record.id, name=record.person_name, id_number=record.id_number,
-            application_number=record.application_number, dob=record.dob, pod=record.pod,
-            address_1=record.address_1, address_2=record.address_2, advocate=record.advocate,
-            state=record.state, district=record.district, extra_fields=payload,
+            record_id=record.id, section=value("section", fallback="G"),
+            seat=value("seat"),
+            reference_id_no=record.application_number or value("referenceidno", "referenceno", "idno", fallback=record.id_number),
+            surname=value("surname"), name=value("name", fallback=record.person_name),
+            alias=value("alias"), parentage=value("parentage"), gender=value("gender"),
+            dob=value("dob", "dateofbirth", fallback=record.dob),
+            place_of_birth=value("placeofbirth", "pob", fallback=record.pod),
+            height=value("height"), complexion=value("complexion"),
+            education_qualification=value("educationqualification", "education"),
+            nationality=value("nationality"), caste=value("caste"), occupation=value("occupation"),
+            spouse_details=value("spousedetails", "spouse"),
+            aadhaar_number=record.id_number or value("aadhaarnumber", "aadhaarno", "aadharno"),
+            other_identity_details=value("otheridentitydetails", "anyotheridentitiesdetails", "otheridentities"),
+            present_address_with_ps=value("presentaddresswithps", "presentaddress", "address1", fallback=record.address_1),
+            permanent_address_with_ps=value("permanentaddresswithps", "permanentaddress", "address2", fallback=record.address_2),
+            passport_no=value("passportno"), expiry_date=value("expirydate"),
+            adverse_info_cr_no=value("adverseinfocrno", "adverseinfo", "crno"),
+            affiliations=value("affiliations", "affiliation"), associates=value("associates"),
+            known_agents_sympathisers=value("knownagentssympathisers", "knownagents", "sympathisers"),
+            nsa=value("nsa"), references=value("references", "reference"),
+            previous_detention=value("previousdetention", "detailsofpreviousdetention"),
+            rowdy_sheet_opened=value("rowdysheetopened", "rowdysheetopenedifany"),
+            remarks=value("remarks"),
         ))
     elif record.section == "F":
         db.merge(FSectionRecord(
             record_id=record.id, name=value("name", fallback=record.person_name),
-            id_number=record.id_number, application_number=record.application_number,
-            dob=value("dateofbirth", "dob", fallback=record.dob),
-            pod=value("place", "pod", fallback=record.pod),
-            address_1=value("presentaddress", "address1", fallback=record.address_1),
-            address_2=value("permanentaddress", "address2", fallback=record.address_2),
-            advocate=record.advocate, state=value("state", fallback=record.state),
-            district=value("psdistrict", "district", fallback=record.district),
-            f_section=value("section", "fsection"),
+            aadhaar_number=record.id_number or value("aadhaarno", "aadharno", "idnumber"),
             reference_no=record.application_number or value("referenceno", "referencenumber"),
-            surname=value("surname"), alias=value("alias"), parent_name=value("parentname"),
-            father_name=value("fathername", fallback=value("parentname")),
-            mother_name=value("mothername"), cr_no=value("crno", "crimenumber"),
-            place=value("place"), height=value("height"), complexion=value("complexion"),
-            education=value("education"), nationality=value("nationality"), caste=value("caste"),
-            occupation=value("occupation"), present_address=value("presentaddress", "address1", fallback=record.address_1),
+            surname=value("surname"), alias=value("alias"), gender=value("gender"),
+            dob=value("dateofbirth", "dob", fallback=record.dob),
+            parentage=value("parentage"),
+            education=value("education"), nationality=value("nationality"),
+            present_address=value("presentaddress", "address1", fallback=record.address_1),
             permanent_address=value("permanentaddress", "address2", fallback=record.address_2),
-            ps1=value("ps1"), ps2=value("ps2"), passport_no=value("passportno"),
-            expiry_date=value("expirydate"), affiliation_1=value("affiliation1"),
-            affiliation_2=value("affiliation2"), affiliation_3=value("affiliation3"),
-            associates=value("associates"), known_agent=value("knownagent"),
-            nasa=value("nasa"), adverse_information=value("adverseinformation", "adverseinfo"),
-            cid=value("cid"), ps_district=value("psdistrict"), remarks=value("remarks"),
             phone_number=value("phonenumber", "phoneno", "phno", "phone"),
-            extra_fields=payload,
+            passport_type=value("passportstatus", "passporttype"),
+            passport_no=value("passportno"),
+            expiry_date=value("expirydate"),
+            loc_rcn_bcn_details=value("locrcnbcndetails", "locrcnbcnissuedwithdetails"),
+            adverse_information=value("adverseinformation", "adverseinfo"),
+            remarks=value("remarks"),
         ))
 
 
@@ -285,24 +413,78 @@ async def lifespan(app: FastAPI):
             with engine.begin() as connection:
                 connection.execute(text(f"ALTER TABLE verification_records ADD COLUMN {column} {column_type}"))
             existing_record_columns.add(column)
+    g_record_columns = {
+        "section": "VARCHAR(40) NOT NULL DEFAULT 'G'", "seat": "VARCHAR(120) NULL",
+        "reference_id_no": "VARCHAR(120) NULL", "surname": "VARCHAR(250) NULL",
+        "alias": "TEXT NULL", "parentage": "TEXT NULL", "gender": "VARCHAR(40) NULL",
+        "place_of_birth": "VARCHAR(250) NULL", "height": "VARCHAR(80) NULL",
+        "complexion": "VARCHAR(120) NULL", "education_qualification": "VARCHAR(250) NULL",
+        "nationality": "VARCHAR(120) NULL", "caste": "VARCHAR(120) NULL",
+        "occupation": "VARCHAR(250) NULL", "spouse_details": "TEXT NULL",
+        "aadhaar_number": "VARCHAR(120) NULL", "other_identity_details": "TEXT NULL",
+        "present_address_with_ps": "TEXT NULL", "permanent_address_with_ps": "TEXT NULL",
+        "passport_no": "VARCHAR(120) NULL", "expiry_date": "VARCHAR(40) NULL",
+        "adverse_info_cr_no": "TEXT NULL", "affiliations": "TEXT NULL",
+        "associates": "TEXT NULL", "known_agents_sympathisers": "TEXT NULL",
+        "nsa": "TEXT NULL", "references": "TEXT NULL", "previous_detention": "TEXT NULL",
+        "rowdy_sheet_opened": "TEXT NULL", "remarks": "TEXT NULL",
+    }
+    existing_g_columns = {column["name"] for column in inspect(engine).get_columns("g_section_records")}
+    for column, column_type in g_record_columns.items():
+        if column not in existing_g_columns:
+            with engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE g_section_records ADD COLUMN `{column}` {column_type}"))
+    for column in {"id_number", "application_number", "pod", "address_1", "address_2", "advocate", "state", "district", "extra_fields"} & existing_g_columns:
+        with engine.begin() as connection:
+            connection.execute(text(f"ALTER TABLE g_section_records DROP COLUMN `{column}`"))
+    vt_record_columns = {column["name"] for column in inspect(engine).get_columns("vt_section_records")}
+    for old_name, new_name, column_type in (
+        ("aadhaar_no", "aadhaar_number", "VARCHAR(120) NULL"),
+        ("case_section", "section_number", "VARCHAR(160) NULL"),
+    ):
+        if old_name in vt_record_columns and new_name not in vt_record_columns:
+            with engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE vt_section_records CHANGE COLUMN `{old_name}` `{new_name}` {column_type}"))
+            vt_record_columns.remove(old_name)
+            vt_record_columns.add(new_name)
+        elif old_name in vt_record_columns and new_name in vt_record_columns:
+            with engine.begin() as connection:
+                connection.execute(text(f"UPDATE vt_section_records SET `{new_name}` = COALESCE(`{new_name}`, `{old_name}`)"))
+                connection.execute(text(f"ALTER TABLE vt_section_records DROP COLUMN `{old_name}`"))
+            vt_record_columns.remove(old_name)
+    if "nationality" not in vt_record_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE vt_section_records ADD COLUMN nationality VARCHAR(120) NULL"))
+    for column in ("crime_no_year", "police_station", "section_number", "case_section"):
+        if column in vt_record_columns:
+            with engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE vt_section_records DROP COLUMN `{column}`"))
     f_record_columns = {
-        "f_section": "VARCHAR(160)", "reference_no": "VARCHAR(120)", "surname": "VARCHAR(250)",
-        "alias": "TEXT", "parent_name": "TEXT", "father_name": "TEXT", "mother_name": "TEXT",
-        "cr_no": "VARCHAR(160)", "place": "VARCHAR(250)", "height": "VARCHAR(80)",
-        "complexion": "VARCHAR(120)", "education": "VARCHAR(250)", "nationality": "VARCHAR(120)",
-        "caste": "VARCHAR(120)", "occupation": "VARCHAR(250)", "present_address": "TEXT",
-        "permanent_address": "TEXT", "ps1": "VARCHAR(250)", "ps2": "VARCHAR(250)",
-        "passport_no": "VARCHAR(120)", "expiry_date": "VARCHAR(40)", "affiliation_1": "TEXT",
-        "affiliation_2": "TEXT", "affiliation_3": "TEXT", "associates": "TEXT",
-        "known_agent": "VARCHAR(40)", "nasa": "VARCHAR(40)", "adverse_information": "TEXT",
-        "cid": "VARCHAR(160)", "ps_district": "VARCHAR(120)", "remarks": "TEXT",
-        "phone_number": "VARCHAR(80)",
+        "name": "VARCHAR(250)", "aadhaar_number": "VARCHAR(120)", "reference_no": "VARCHAR(120)",
+        "surname": "VARCHAR(250)", "alias": "TEXT", "gender": "VARCHAR(40)",
+        "dob": "VARCHAR(40)", "parentage": "TEXT", "education": "VARCHAR(250)",
+        "nationality": "VARCHAR(120)", "present_address": "TEXT", "permanent_address": "TEXT",
+        "phone_number": "VARCHAR(80)", "passport_type": "VARCHAR(40)",
+        "passport_no": "VARCHAR(120)", "expiry_date": "VARCHAR(40)",
+        "loc_rcn_bcn_details": "TEXT", "adverse_information": "TEXT", "remarks": "TEXT",
     }
     existing_f_columns = {column["name"] for column in inspect(engine).get_columns("f_section_records")}
+    if "id_number" in existing_f_columns and "aadhaar_number" not in existing_f_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE f_section_records CHANGE COLUMN id_number aadhaar_number VARCHAR(120) NULL"))
+        existing_f_columns.remove("id_number")
+        existing_f_columns.add("aadhaar_number")
     for column, column_type in f_record_columns.items():
         if column not in existing_f_columns:
             with engine.begin() as connection:
                 connection.execute(text(f"ALTER TABLE f_section_records ADD COLUMN {column} {column_type}"))
+    if "id_number" in existing_f_columns and "aadhaar_number" in existing_f_columns:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE f_section_records SET aadhaar_number = COALESCE(aadhaar_number, id_number)"))
+    allowed_f_columns = set(f_record_columns) | {"record_id"}
+    for column in existing_f_columns - allowed_f_columns:
+        with engine.begin() as connection:
+            connection.execute(text(f"ALTER TABLE f_section_records DROP COLUMN `{column}`"))
     with engine.begin() as connection:
         connection.execute(text("UPDATE verification_records SET source_application = 'intelligence_index_search' WHERE source_application IN ('job_verification', 'passport_verification')"))
         connection.execute(text("UPDATE upload_batches SET source_application = 'intelligence_index_search' WHERE source_application IN ('job_verification', 'passport_verification')"))
@@ -484,6 +666,85 @@ def admin_summary(db: Session = Depends(get_db), admin: User = Depends(require_a
 def admin_activity(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     rows = db.query(ActivityLog).order_by(ActivityLog.created_at.desc()).limit(100).all()
     return [{"id": r.id, "user_id": r.user_id, "action": r.action, "detail": r.detail, "created_at": iso_utc(r.created_at)} for r in rows]
+
+def check_f_district_access(user: User, portal: str):
+    if portal != "intelligence_index_search":
+        raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
+    if user.role != "admin" and user.section != "F":
+        raise HTTPException(status_code=403, detail="F Section access is required")
+
+@app.get("/api/f-district-input/records")
+def f_district_input_records(
+    limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+    portal: str = Depends(get_current_portal),
+):
+    check_f_district_access(user, portal)
+    query = db.query(FDistrictInputRecord)
+    total = query.count()
+    rows = query.order_by(FDistrictInputRecord.created_at.desc(), FDistrictInputRecord.id.desc()).offset(offset).limit(limit).all()
+    return {"total": total, "items": [{
+        "id": row.id, "source_filename": row.source_filename, "report_title": row.report_title,
+        "generated_on": row.generated_on, "office_name": row.office_name,
+        "reporting_period": row.reporting_period, "generated_by": row.generated_by,
+        "serial_number": row.serial_number, "dphq_id_name": row.dphq_id_name,
+        "police_station": row.police_station, "file_number": row.file_number,
+        "pv_request_id": row.pv_request_id, "applicant_name": row.applicant_name,
+        "gender": row.gender, "date_of_birth": row.date_of_birth,
+        "place_of_birth": row.place_of_birth, "spouse_name": row.spouse_name,
+        "father_name": row.father_name, "pv_initiation_date": row.pv_initiation_date,
+        "pv_request_status": row.pv_request_status, "verification_address": row.verification_address,
+        "permanent_address": row.permanent_address, "pv_sequence_no": row.pv_sequence_no,
+        "email_id": row.email_id, "phone_no": row.phone_no, "payload": row.payload,
+        "created_at": iso_utc(row.created_at),
+    } for row in rows]}
+
+@app.post("/api/f-district-input/upload")
+async def upload_f_district_input(
+    file: UploadFile = File(...), preview_only: bool = Form(True),
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+    portal: str = Depends(get_current_portal),
+):
+    check_f_district_access(user, portal)
+    filename = (file.filename or "district-input").replace("\\", "/").rsplit("/", 1)[-1][:255]
+    if not filename.lower().endswith((".xls", ".xlsx")):
+        raise HTTPException(status_code=400, detail="Choose the District Input .xls or .xlsx workbook")
+    max_upload_bytes = settings.max_upload_mb * 1024 * 1024
+    content_buffer = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        if len(content_buffer) + len(chunk) > max_upload_bytes:
+            raise HTTPException(status_code=413, detail=f"File exceeds {settings.max_upload_mb} MB limit")
+        content_buffer.extend(chunk)
+    await file.close()
+    metadata, parsed_rows = read_district_input_file(bytes(content_buffer), filename)
+    valid_rows = [row for row in parsed_rows if row["status"] == "valid"]
+    if preview_only:
+        return {
+            "preview": True, "filename": filename, "total_rows": len(parsed_rows),
+            "valid_rows": len(valid_rows), "failed_rows": len(parsed_rows) - len(valid_rows),
+            "table": "f_district_input_records", "metadata": metadata,
+            "columns": list(DISTRICT_INPUT_FIELDS.keys()),
+            "rows": [{key: row[key] for key in DISTRICT_INPUT_FIELDS} | {"status": row["status"]} for row in parsed_rows[:100]],
+        }
+    records = []
+    for row in valid_rows:
+        values = {field: row[field] or None for field in DISTRICT_INPUT_FIELDS}
+        values["applicant_name"] = row["applicant_name"].strip()
+        records.append(FDistrictInputRecord(
+            source_filename=filename, report_title=metadata["report_title"],
+            generated_on=metadata["generated_on"], office_name=metadata["office_name"],
+            reporting_period=metadata["reporting_period"], generated_by=metadata["generated_by"],
+            payload=row["payload"], uploaded_by=user.id, **values,
+        ))
+    if records:
+        db.add_all(records)
+        db.commit()
+    log_activity(db, user, "f_district_input_uploaded", f"file={filename}; rows={len(records)}")
+    return {
+        "preview": False, "filename": filename, "table": "f_district_input_records",
+        "total_rows": len(parsed_rows), "successful_rows": len(records),
+        "failed_rows": len(parsed_rows) - len(records),
+    }
 
 @app.post("/api/uploads")
 async def upload_data(
@@ -787,6 +1048,7 @@ def create_record(body: RecordCreate, db: Session = Depends(get_db), user: User 
         payload.update({
             "Section": body.f_section, "Reference No.": body.reference_no or body.application_number,
             "Surname": body.surname, "Name": body.name, "Alias": body.alias,
+            "Parentage": body.parentage, "Aadhaar No": body.id_number,
             "Father Name": body.father_name,
             "Mother Name": body.mother_name, "Gender": body.gender,
             "Date of Birth": body.dob, "Place": body.place, "Height": body.height,
@@ -977,6 +1239,10 @@ def search_records(
                 "seat", "spouse_details", "other_identity_details", "age", "passport_type",
                 "new_passport_details", "loc_rcn_bcn_details", "affiliations", "known_agents", "nsa",
                 "references", "previous_detention", "rowdy_sheet",
+                "ID Number", "Aadhaar No", "DOB", "Date of Birth", "POD", "POB",
+                "Education qualification", "Caste", "Occupation", "Address-1 (Present)",
+                "Address-2 (Permanent)", "Passport No.", "Adverse info. (Cr. No.)",
+                "Known agents / sympathisers", "Details of previous detention", "Rowdy sheet opened, if any",
             )
             query = query.filter(or_(
                 VerificationRecord.person_name.ilike(like),
