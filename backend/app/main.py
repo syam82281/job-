@@ -3,7 +3,7 @@ from zipfile import BadZipFile, ZipFile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from sqlalchemy.orm import Session
@@ -62,6 +62,7 @@ def rows_from_worksheet(worksheet) -> list[dict]:
     return [dict(zip(headers, row)) for row in raw[1:] if any(value is not None for value in row)]
 
 DISTRICT_INPUT_FIELDS = {
+    "district": ("district", "districtname", "dist", "distname"),
     "serial_number": ("srno", "serialnumber"),
     "dphq_id_name": ("dphqidname",),
     "police_station": ("policestation",),
@@ -94,8 +95,29 @@ def spreadsheet_value(value) -> str:
         return str(int(value))
     return str(value).strip()
 
+def district_from_label(label: str) -> str | None:
+    value = re.sub(r"\.[^.]+$", "", str(label or "")).strip(" _-.")
+    explicit = re.search(r"(?i)\b(?:district|dist)\s*(?:name)?\s*[:\-]\s*(.+)$", value)
+    if explicit:
+        candidate = explicit.group(1).strip(" _-.,")
+        return candidate or None
+    prefixed = re.match(r"(?i)^(?:district|dist)\s+(?:input|data|report)(?:\s*[-_:]\s*|\s+)(.+)$", value)
+    if prefixed:
+        candidate = prefixed.group(1).strip(" _-.,")
+        if candidate and not re.search(r"(?i)\b(f[- ]?section|data|input|report|form)\b", candidate):
+            return candidate
+    suffix = re.match(r"(?i)^(.+?)\s+(?:district|dist)(?:\s+(?:input|data|report))?$", value)
+    if suffix:
+        return suffix.group(1).strip(" _-.,") or None
+    if normalized_header(value) in {"", "sheet1", "sheet", "districtinput", "districtinputdata", "fsection", "inputdata"}:
+        return None
+    if re.search(r"(?i)\b(sheet|input|data|report|form|section)\b", value):
+        return None
+    return value if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,70}", value) else None
+
 def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[dict]]:
     raw_rows: list[list] = []
+    sheet_name = ""
     if filename.lower().endswith(".xls"):
         try:
             import xlrd
@@ -104,6 +126,7 @@ def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[
         try:
             workbook = xlrd.open_workbook(file_contents=content, on_demand=True)
             sheet = workbook.sheet_by_index(0)
+            sheet_name = sheet.name
             if sheet.nrows > 50001 or sheet.ncols > 200:
                 raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row or 200-column limit")
             for row_index in range(sheet.nrows):
@@ -131,6 +154,7 @@ def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[
                     raise HTTPException(status_code=413, detail="Spreadsheet expands beyond the allowed size")
             workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
             sheet = workbook.active
+            sheet_name = sheet.title
             if (sheet.max_row or 0) > 50001 or (sheet.max_column or 0) > 200:
                 workbook.close()
                 raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row or 200-column limit")
@@ -151,10 +175,16 @@ def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[
     if header_index is None:
         raise HTTPException(status_code=400, detail="Could not find the District Input header row. Include Applicant Name, PV Request ID, and the report columns.")
 
-    metadata = {"report_title": None, "generated_on": None, "office_name": None, "reporting_period": None, "generated_by": None}
+    metadata = {"report_title": None, "generated_on": None, "office_name": None, "reporting_period": None, "generated_by": None, "district": None}
     for row in raw_rows[:header_index]:
         line = " ".join(spreadsheet_value(value) for value in row if value not in (None, "")).strip(" ,")
         lower = line.lower()
+        for column_index, cell in enumerate(row):
+            if normalized_header(cell) in {"district", "districtname", "dist", "distname"}:
+                next_value = next((spreadsheet_value(value) for value in row[column_index + 1:] if value not in (None, "")), "")
+                if next_value:
+                    metadata["district"] = next_value
+                    break
         if "police verification" in lower and "report" in lower:
             metadata["report_title"] = line
         elif "generated on" in lower:
@@ -165,6 +195,10 @@ def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[
             metadata["generated_by"] = re.sub(r"(?i)^.*?generated\s*by\s*:?\s*", "", line).strip()
         elif "dphq" in lower or "sp office" in lower:
             metadata["office_name"] = line
+            office_district = re.search(r"(?i)\bSP\s+Office\s*,?\s*([^,()]+)", line)
+            if office_district and not metadata["district"]:
+                metadata["district"] = office_district.group(1).strip()
+    metadata["district"] = metadata["district"] or district_from_label(sheet_name) or district_from_label(filename)
 
     headers = [spreadsheet_value(value) for value in raw_rows[header_index]]
     rows = []
@@ -176,6 +210,12 @@ def read_district_input_file(content: bytes, filename: str) -> tuple[dict, list[
         values = {}
         for field_name, aliases in DISTRICT_INPUT_FIELDS.items():
             values[field_name] = next((lower[alias] for alias in aliases if lower.get(alias)), "")
+        if not values["district"]:
+            dphq_district = re.search(r"/\s*([^/]+?)\s*$", values.get("dphq_id_name", ""))
+            if dphq_district:
+                values["district"] = dphq_district.group(1).strip()
+        if not values["district"] and metadata["district"]:
+            values["district"] = metadata["district"]
         rows.append({**values, "payload": clean, "status": "valid" if values["applicant_name"] else "invalid"})
         if len(rows) > 50000:
             raise HTTPException(status_code=413, detail="Spreadsheet exceeds the 50,000-row limit")
@@ -395,6 +435,20 @@ def sync_section_record(db: Session, record: VerificationRecord):
 async def lifespan(app: FastAPI):
     settings.validate_security()
     Base.metadata.create_all(bind=engine)
+    district_input_columns = {column["name"] for column in inspect(engine).get_columns("f_district_input_records")}
+    if "district" not in district_input_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE f_district_input_records ADD COLUMN district VARCHAR(120) NULL"))
+        district_input_columns.add("district")
+    for column, column_type in {
+        "deletion_request_status": "VARCHAR(20) NULL",
+        "deletion_reason": "TEXT NULL",
+        "deletion_requested_by": "INTEGER NULL",
+    }.items():
+        if column not in district_input_columns:
+            with engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE f_district_input_records ADD COLUMN `{column}` {column_type}"))
+            district_input_columns.add(column)
     record_columns = {
         "id_number": "VARCHAR(120)",
         "dob": "VARCHAR(40)",
@@ -490,6 +544,10 @@ async def lifespan(app: FastAPI):
         connection.execute(text("UPDATE upload_batches SET source_application = 'intelligence_index_search' WHERE source_application IN ('job_verification', 'passport_verification')"))
     db = SessionLocal()
     try:
+        for district_row in db.query(FDistrictInputRecord).filter(FDistrictInputRecord.district.is_(None)).yield_per(500):
+            row_payload = district_row.payload or {}
+            district_row.district = next((spreadsheet_value(value) for key, value in row_payload.items()
+                if normalized_header(key) in {"district", "districtname"} and value not in (None, "")), None)
         for existing_record in db.query(VerificationRecord).yield_per(500):
             sync_section_record(db, existing_record)
         db.commit()
@@ -604,8 +662,6 @@ def request_record_deletion(record_id: int, reason: str = Query(..., min_length=
         raise HTTPException(status_code=400, detail="Admins can delete records directly")
     if user.section != record.section:
         raise HTTPException(status_code=404, detail="Record not found")
-    if record.section != "V&T" and record.uploaded_by != user.id:
-        raise HTTPException(status_code=403, detail="You can request deletion only for records you added")
     if record.deletion_request_status == "pending":
         raise HTTPException(status_code=409, detail="A deletion request is already pending")
     record.deletion_reason = reason.strip()
@@ -670,24 +726,79 @@ def admin_activity(db: Session = Depends(get_db), admin: User = Depends(require_
 def check_f_district_access(user: User, portal: str):
     if portal != "intelligence_index_search":
         raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
-    if user.role != "admin" and user.section != "F":
-        raise HTTPException(status_code=403, detail="F Section access is required")
+
+@app.get("/api/admin/f-district-input/deletion-requests")
+def list_f_district_input_deletion_requests(
+    db: Session = Depends(get_db), admin: User = Depends(require_admin),
+    portal: str = Depends(get_current_portal),
+):
+    if portal != "intelligence_index_search":
+        raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
+    records = db.query(FDistrictInputRecord).filter(
+        FDistrictInputRecord.deletion_request_status == "pending"
+    ).order_by(FDistrictInputRecord.id.desc()).all()
+    return [{
+        "id": row.id, "district": row.district, "applicant_name": row.applicant_name,
+        "pv_request_id": row.pv_request_id, "file_number": row.file_number,
+        "requested_by": row.deletion_requested_by, "reason": row.deletion_reason,
+    } for row in records]
+
+@app.post("/api/admin/f-district-input/deletion-requests/{record_id}/{decision}")
+def decide_f_district_input_deletion(
+    record_id: int, decision: str, db: Session = Depends(get_db),
+    admin: User = Depends(require_admin), portal: str = Depends(get_current_portal),
+):
+    if portal != "intelligence_index_search":
+        raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
+    if decision not in {"approve", "reject"}:
+        raise HTTPException(status_code=400, detail="Decision must be approve or reject")
+    record = db.query(FDistrictInputRecord).filter(
+        FDistrictInputRecord.id == record_id,
+        FDistrictInputRecord.deletion_request_status == "pending",
+    ).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Pending District Input deletion request not found")
+    if decision == "approve":
+        db.delete(record)
+        log_activity(db, admin, "f_district_input_deletion_approved", f"record_id={record_id}; reason={record.deletion_reason or ''}")
+        return {"id": record_id, "message": "District Input deletion approved"}
+    record.deletion_request_status = "rejected"
+    db.commit()
+    log_activity(db, admin, "f_district_input_deletion_rejected", f"record_id={record_id}")
+    return {"id": record_id, "message": "District Input deletion rejected"}
 
 @app.get("/api/f-district-input/records")
 def f_district_input_records(
     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+    search: str | None = Query(None, max_length=200),
+    district: str | None = Query(None, max_length=120),
     db: Session = Depends(get_db), user: User = Depends(get_current_user),
     portal: str = Depends(get_current_portal),
 ):
     check_f_district_access(user, portal)
     query = db.query(FDistrictInputRecord)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.filter(or_(
+            FDistrictInputRecord.district.ilike(pattern), FDistrictInputRecord.applicant_name.ilike(pattern),
+            FDistrictInputRecord.police_station.ilike(pattern), FDistrictInputRecord.file_number.ilike(pattern),
+            FDistrictInputRecord.pv_request_id.ilike(pattern),
+        ))
+    if district:
+        if district == "__unassigned__":
+            query = query.filter(or_(FDistrictInputRecord.district.is_(None), FDistrictInputRecord.district == ""))
+        else:
+            query = query.filter(FDistrictInputRecord.district == district)
     total = query.count()
     rows = query.order_by(FDistrictInputRecord.created_at.desc(), FDistrictInputRecord.id.desc()).offset(offset).limit(limit).all()
-    return {"total": total, "items": [{
+    districts = [row[0] for row in db.query(FDistrictInputRecord.district).filter(
+        FDistrictInputRecord.district.is_not(None), FDistrictInputRecord.district != ""
+    ).distinct().order_by(FDistrictInputRecord.district).all()]
+    return {"total": total, "districts": districts, "items": [{
         "id": row.id, "source_filename": row.source_filename, "report_title": row.report_title,
         "generated_on": row.generated_on, "office_name": row.office_name,
         "reporting_period": row.reporting_period, "generated_by": row.generated_by,
-        "serial_number": row.serial_number, "dphq_id_name": row.dphq_id_name,
+        "district": row.district, "serial_number": row.serial_number, "dphq_id_name": row.dphq_id_name,
         "police_station": row.police_station, "file_number": row.file_number,
         "pv_request_id": row.pv_request_id, "applicant_name": row.applicant_name,
         "gender": row.gender, "date_of_birth": row.date_of_birth,
@@ -696,12 +807,70 @@ def f_district_input_records(
         "pv_request_status": row.pv_request_status, "verification_address": row.verification_address,
         "permanent_address": row.permanent_address, "pv_sequence_no": row.pv_sequence_no,
         "email_id": row.email_id, "phone_no": row.phone_no, "payload": row.payload,
+        "deletion_request_status": row.deletion_request_status,
         "created_at": iso_utc(row.created_at),
     } for row in rows]}
+
+@app.put("/api/f-district-input/records/{record_id}")
+def update_f_district_input_record(
+    record_id: int, updates: dict = Body(...),
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
+    portal: str = Depends(get_current_portal),
+):
+    check_f_district_access(user, portal)
+    record = db.query(FDistrictInputRecord).filter(FDistrictInputRecord.id == record_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="District Input record not found")
+    allowed = set(DISTRICT_INPUT_FIELDS)
+    max_lengths = {
+        "district": 120, "serial_number": 80, "dphq_id_name": 250, "police_station": 250,
+        "file_number": 160, "pv_request_id": 160, "applicant_name": 250, "gender": 40,
+        "date_of_birth": 40, "place_of_birth": 250, "spouse_name": 250, "father_name": 250,
+        "pv_initiation_date": 40, "pv_request_status": 120, "pv_sequence_no": 160,
+        "email_id": 320, "phone_no": 80,
+    }
+    for field, value in updates.items():
+        if field not in allowed:
+            continue
+        cleaned = str(value).strip() if value is not None else ""
+        if cleaned and len(cleaned) > max_lengths.get(field, 20000):
+            raise HTTPException(status_code=400, detail=f"{field.replace('_', ' ').title()} is too long")
+        setattr(record, field, cleaned or None)
+    if not record.applicant_name:
+        raise HTTPException(status_code=400, detail="Applicant Name is required")
+    if record.district and len(record.district) > 120:
+        raise HTTPException(status_code=400, detail="District name must be 120 characters or fewer")
+    record.payload = {**(record.payload or {}), **{key: getattr(record, key) for key in allowed if key in updates}}
+    db.commit()
+    log_activity(db, user, "f_district_input_record_updated", f"record_id={record.id}")
+    return {"id": record.id, "message": "District Input record updated"}
+
+@app.delete("/api/f-district-input/records/{record_id}")
+def delete_f_district_input_record(
+    record_id: int, reason: str | None = Query(None, max_length=1000), db: Session = Depends(get_db),
+    user: User = Depends(get_current_user), portal: str = Depends(get_current_portal),
+):
+    check_f_district_access(user, portal)
+    record = db.query(FDistrictInputRecord).filter(FDistrictInputRecord.id == record_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="District Input record not found")
+    if user.role == "admin":
+        db.delete(record)
+        log_activity(db, user, "f_district_input_record_deleted", f"record_id={record_id}; reason={reason or ''}")
+        return {"id": record_id, "status": "deleted", "message": "District Input record deleted"}
+    if record.deletion_request_status == "pending":
+        raise HTTPException(status_code=409, detail="A deletion request is already pending for this record")
+    record.deletion_request_status = "pending"
+    record.deletion_requested_by = user.id
+    record.deletion_reason = reason.strip() if reason and reason.strip() else f"Deletion requested by {user.username}"
+    db.commit()
+    log_activity(db, user, "f_district_input_deletion_requested", f"record_id={record_id}; reason={record.deletion_reason}")
+    return {"id": record_id, "status": "pending", "message": "Deletion request sent to an administrator"}
 
 @app.post("/api/f-district-input/upload")
 async def upload_f_district_input(
     file: UploadFile = File(...), preview_only: bool = Form(True),
+    district: str | None = Form(None),
     db: Session = Depends(get_db), user: User = Depends(get_current_user),
     portal: str = Depends(get_current_portal),
 ):
@@ -719,15 +888,25 @@ async def upload_f_district_input(
     metadata, parsed_rows = read_district_input_file(bytes(content_buffer), filename)
     valid_rows = [row for row in parsed_rows if row["status"] == "valid"]
     if preview_only:
+        districts = sorted({row["district"].strip() for row in parsed_rows if row.get("district", "").strip()})
+        if any(not row.get("district", "").strip() for row in parsed_rows):
+            districts.append("__unassigned__")
         return {
             "preview": True, "filename": filename, "total_rows": len(parsed_rows),
             "valid_rows": len(valid_rows), "failed_rows": len(parsed_rows) - len(valid_rows),
             "table": "f_district_input_records", "metadata": metadata,
+            "districts": districts,
             "columns": list(DISTRICT_INPUT_FIELDS.keys()),
             "rows": [{key: row[key] for key in DISTRICT_INPUT_FIELDS} | {"status": row["status"]} for row in parsed_rows[:100]],
         }
+    district_rows = valid_rows
+    if district:
+        district_rows = [row for row in valid_rows if (
+            (not row.get("district", "").strip() and district == "__unassigned__")
+            or row.get("district", "").strip() == district
+        )]
     records = []
-    for row in valid_rows:
+    for row in district_rows:
         values = {field: row[field] or None for field in DISTRICT_INPUT_FIELDS}
         values["applicant_name"] = row["applicant_name"].strip()
         records.append(FDistrictInputRecord(
@@ -743,7 +922,7 @@ async def upload_f_district_input(
     return {
         "preview": False, "filename": filename, "table": "f_district_input_records",
         "total_rows": len(parsed_rows), "successful_rows": len(records),
-        "failed_rows": len(parsed_rows) - len(records),
+        "failed_rows": len(parsed_rows) - len(records), "district": district,
     }
 
 @app.post("/api/uploads")
@@ -1110,8 +1289,6 @@ def update_record(record_id: int, body: RecordUpdate, db: Session = Depends(get_
     if user.role != "admin":
         if user.section != record.section:
             raise HTTPException(status_code=404, detail="Record not found")
-        if record.section != "V&T" and record.uploaded_by != user.id:
-            raise HTTPException(status_code=403, detail="You can edit only records you added")
     updates = body.model_dump(exclude_unset=True)
     section_fields = updates.pop("section_fields", {})
     if record.section == "V&T" and "dob" in updates:

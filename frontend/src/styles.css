@@ -90,3 +90,11 @@
 .vt-update-result:hover{border-color:#8eabe0;background:#f5f8ff}
 .vt-update-result b{font-size:12px}.vt-update-result span{font-size:10px;color:#718099}
 @media(max-width:1000px){.manual-entry-layout.with-vt-update{grid-template-columns:1fr}}
+.district-record-search{display:grid;grid-template-columns:minmax(220px,1fr) minmax(170px,240px) auto;gap:10px;margin:16px 0}
+.district-record-search input,.district-record-search select,.district-submit-picker select{min-width:0;padding:10px 12px;border:1px solid #d8e1ef;border-radius:8px;background:#fff;color:#23334d}
+.district-name-highlight{display:inline-flex;align-items:center;border-radius:999px;padding:4px 10px;background:#fff0b8;color:#694b00;font-weight:800;white-space:nowrap;border:1px solid #f1d475}
+.district-submit-picker{padding:12px;background:#fff9e7;border:1px solid #f3df9d;border-radius:9px}
+.district-submit-picker select{width:100%;margin-top:6px}
+.district-submit-picker small{display:block;margin-top:7px;color:#8a5800}
+@media(max-width:700px){.district-record-search{grid-template-columns:1fr}.district-record-search button{width:100%}}
+.district-row-actions{display:flex;gap:6px;align-items:center}.district-row-actions button{display:inline-flex;align-items:center;gap:5px;padding:7px 9px;white-space:nowrap}.danger-button{display:inline-flex;align-items:center;gap:5px;border:1px solid #f1c7c7;border-radius:7px;background:#fff1f1;color:#a52323;padding:8px 11px;font-size:12px;font-weight:700}.danger-button:hover{background:#ffe1e1}.danger-button:disabled{opacity:.55;cursor:not-allowed}

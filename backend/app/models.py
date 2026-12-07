@@ -133,6 +133,7 @@ class FDistrictInputRecord(Base):
     office_name: Mapped[str | None] = mapped_column(String(250), nullable=True)
     reporting_period: Mapped[str | None] = mapped_column(String(250), nullable=True)
     generated_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    district: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
     serial_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
     dphq_id_name: Mapped[str | None] = mapped_column(String(250), nullable=True)
     police_station: Mapped[str | None] = mapped_column(String(250), nullable=True, index=True)
@@ -153,6 +154,9 @@ class FDistrictInputRecord(Base):
     phone_no: Mapped[str | None] = mapped_column(String(80), nullable=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     uploaded_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    deletion_request_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    deletion_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    deletion_requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 class UploadBatch(Base):
