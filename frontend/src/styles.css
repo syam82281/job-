@@ -98,3 +98,5 @@
 .district-submit-picker small{display:block;margin-top:7px;color:#8a5800}
 @media(max-width:700px){.district-record-search{grid-template-columns:1fr}.district-record-search button{width:100%}}
 .district-row-actions{display:flex;gap:6px;align-items:center}.district-row-actions button{display:inline-flex;align-items:center;gap:5px;padding:7px 9px;white-space:nowrap}.danger-button{display:inline-flex;align-items:center;gap:5px;border:1px solid #f1c7c7;border-radius:7px;background:#fff1f1;color:#a52323;padding:8px 11px;font-size:12px;font-weight:700}.danger-button:hover{background:#ffe1e1}.danger-button:disabled{opacity:.55;cursor:not-allowed}
+
+.adverse-review-status{display:inline-flex;align-items:center;padding:4px 8px;border-radius:999px;font-size:10px;font-weight:700;white-space:nowrap}.adverse-review-status.is-adverse{background:#fff0f0;color:#a93232}.adverse-review-status.is-clear{background:#e9f8f1;color:#21865d}.adverse-review-status.is-unreviewed{background:#f0f2f5;color:#64748b}

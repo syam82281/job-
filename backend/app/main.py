@@ -444,6 +444,11 @@ async def lifespan(app: FastAPI):
         "deletion_request_status": "VARCHAR(20) NULL",
         "deletion_reason": "TEXT NULL",
         "deletion_requested_by": "INTEGER NULL",
+        "adverse_status": "VARCHAR(30) NULL",
+        "adverse_crime_number": "VARCHAR(160) NULL",
+        "adverse_police_station": "VARCHAR(250) NULL",
+        "adverse_sections": "TEXT NULL",
+        "adverse_details": "TEXT NULL",
     }.items():
         if column not in district_input_columns:
             with engine.begin() as connection:
@@ -782,7 +787,9 @@ def f_district_input_records(
         query = query.filter(or_(
             FDistrictInputRecord.district.ilike(pattern), FDistrictInputRecord.applicant_name.ilike(pattern),
             FDistrictInputRecord.police_station.ilike(pattern), FDistrictInputRecord.file_number.ilike(pattern),
-            FDistrictInputRecord.pv_request_id.ilike(pattern),
+            FDistrictInputRecord.pv_request_id.ilike(pattern), FDistrictInputRecord.adverse_status.ilike(pattern),
+            FDistrictInputRecord.adverse_crime_number.ilike(pattern), FDistrictInputRecord.adverse_police_station.ilike(pattern),
+            FDistrictInputRecord.adverse_sections.ilike(pattern), FDistrictInputRecord.adverse_details.ilike(pattern),
         ))
     if district:
         if district == "__unassigned__":
@@ -806,7 +813,9 @@ def f_district_input_records(
         "father_name": row.father_name, "pv_initiation_date": row.pv_initiation_date,
         "pv_request_status": row.pv_request_status, "verification_address": row.verification_address,
         "permanent_address": row.permanent_address, "pv_sequence_no": row.pv_sequence_no,
-        "email_id": row.email_id, "phone_no": row.phone_no, "payload": row.payload,
+        "email_id": row.email_id, "phone_no": row.phone_no, "adverse_status": row.adverse_status,
+        "adverse_crime_number": row.adverse_crime_number, "adverse_police_station": row.adverse_police_station,
+        "adverse_sections": row.adverse_sections, "adverse_details": row.adverse_details, "payload": row.payload,
         "deletion_request_status": row.deletion_request_status,
         "created_at": iso_utc(row.created_at),
     } for row in rows]}
@@ -821,13 +830,18 @@ def update_f_district_input_record(
     record = db.query(FDistrictInputRecord).filter(FDistrictInputRecord.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="District Input record not found")
-    allowed = set(DISTRICT_INPUT_FIELDS)
+    allowed = set(DISTRICT_INPUT_FIELDS) | {
+        "adverse_status", "adverse_crime_number", "adverse_police_station", "adverse_sections", "adverse_details",
+    }
+    if updates.get("adverse_status") not in (None, "", "Not reviewed", "Adverse", "Nothing Adverse"):
+        raise HTTPException(status_code=400, detail="Adverse status must be Adverse or Nothing Adverse")
     max_lengths = {
         "district": 120, "serial_number": 80, "dphq_id_name": 250, "police_station": 250,
         "file_number": 160, "pv_request_id": 160, "applicant_name": 250, "gender": 40,
         "date_of_birth": 40, "place_of_birth": 250, "spouse_name": 250, "father_name": 250,
         "pv_initiation_date": 40, "pv_request_status": 120, "pv_sequence_no": 160,
         "email_id": 320, "phone_no": 80,
+        "adverse_status": 30, "adverse_crime_number": 160, "adverse_police_station": 250,
     }
     for field, value in updates.items():
         if field not in allowed:
