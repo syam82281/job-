@@ -113,7 +113,7 @@ class RecordUpdate(BaseModel):
 
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=80)
-    password: str = Field(min_length=16, max_length=72)
+    password: str = Field(min_length=5, max_length=5)
     role: Literal["admin", "section_user"] = "section_user"
     section: Section | None = None
 

@@ -123,7 +123,7 @@ Production startup rejects missing or weak secrets and mismatched database crede
 
 - **Administrator:** can create and disable section users, upload or add records in any section, access administration screens, and review deletion requests.
 - **Section user:** is assigned one section and is restricted to that section for section-scoped record operations.
-- User accounts are created in **User Management** by an administrator. Temporary passwords must be 16–72 characters. Every user can change their password from **Change Password**.
+- User accounts are created in **User Management** by an administrator. Temporary passwords for section users and passwords set in **Change Password** must be exactly 5 characters.
 - The target account plan is 10 users per section (30 section users total). This is an operational target, not a limit automatically enforced by the application.
 - The initial administrator is created from the configured environment values on first startup. Changing those values later does not automatically change an existing administrator's password.
 

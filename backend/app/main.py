@@ -614,8 +614,8 @@ def me(user: User = Depends(get_current_user), portal: str = Depends(get_current
 def change_password(old_password: str = Form(...), new_password: str = Form(...), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if not verify_password(old_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    if len(new_password) < 16:
-        raise HTTPException(status_code=400, detail="New password must be at least 16 characters")
+    if len(new_password) != 5:
+        raise HTTPException(status_code=400, detail="New password must be exactly 5 characters")
     if len(new_password.encode("utf-8")) > 72:
         raise HTTPException(status_code=400, detail="New password must not exceed 72 UTF-8 bytes")
     user.password_hash = hash_password(new_password)
