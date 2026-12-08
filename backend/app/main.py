@@ -728,6 +728,17 @@ def admin_activity(db: Session = Depends(get_db), admin: User = Depends(require_
     rows = db.query(ActivityLog).order_by(ActivityLog.created_at.desc()).limit(100).all()
     return [{"id": r.id, "user_id": r.user_id, "action": r.action, "detail": r.detail, "created_at": iso_utc(r.created_at)} for r in rows]
 
+@app.get("/api/admin/deletion-activity")
+def admin_deletion_activity(
+    limit: int = Query(200, ge=1, le=500), db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    rows = db.query(ActivityLog, User.username).outerjoin(User, ActivityLog.user_id == User.id).filter(or_(
+        ActivityLog.action.ilike("%delet%"), ActivityLog.action.ilike("%restor%"),
+    )).order_by(ActivityLog.created_at.desc(), ActivityLog.id.desc()).limit(limit).all()
+    return [{"id": row.id, "user_id": row.user_id, "username": username, "action": row.action,
+             "detail": row.detail, "created_at": iso_utc(row.created_at)} for row, username in rows]
+
 def check_f_district_access(user: User, portal: str):
     if portal != "intelligence_index_search":
         raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
