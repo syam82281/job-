@@ -731,6 +731,8 @@ def admin_activity(db: Session = Depends(get_db), admin: User = Depends(require_
 def check_f_district_access(user: User, portal: str):
     if portal != "intelligence_index_search":
         raise HTTPException(status_code=403, detail="This login is limited to the selected verification workspace")
+    if user.role != "section_user" or user.section != "F":
+        raise HTTPException(status_code=403, detail="District Input is available only to F section users")
 
 @app.get("/api/admin/f-district-input/deletion-requests")
 def list_f_district_input_deletion_requests(
