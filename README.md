@@ -27,7 +27,7 @@ The app runs as a standalone verification workspace. It does not currently conne
 | --- | --- |
 | Frontend | React, TypeScript, Vite, lucide-react |
 | Backend | Python 3.12, FastAPI, SQLAlchemy, Pydantic |
-| Database | MySQL 8.4 |
+| Database | PostgreSQL 16 |
 | Spreadsheet support | openpyxl (XLSX), Python CSV reader |
 | Containers and web server | Docker Compose, Nginx |
 | Authentication | JWT bearer tokens; passwords are hashed with bcrypt |
@@ -64,14 +64,14 @@ Requirements: Docker Desktop (or Docker Engine) with Docker Compose enabled.
 
 1. Open a terminal in the `verification-management` directory.
 2. Copy `.env.example` to `.env`.
-3. Replace every placeholder in `.env`. Use a unique random `SECRET_KEY` (at least 32 characters), `ADMIN_PASSWORD` (16–72 characters), and separate `MYSQL_PASSWORD` and `MYSQL_ROOT_PASSWORD` values (at least 24 each). Keep bcrypt passwords at or below 72 UTF-8 bytes. URL-encode the application password in `DATABASE_URL`. Keep `APP_ENV=production` and set `TRUSTED_HOSTS` and `CORS_ORIGINS` to the actual hostnames and HTTPS origins.
+3. Replace every placeholder in `.env`. Use a unique random `SECRET_KEY` (at least 32 characters), `ADMIN_PASSWORD` (16–72 characters), and `POSTGRES_PASSWORD` (at least 24 characters). Keep bcrypt passwords at or below 72 UTF-8 bytes. URL-encode the database password in `DATABASE_URL`. Keep `APP_ENV=production` and set `TRUSTED_HOSTS` and `CORS_ORIGINS` to the actual hostnames and HTTPS origins.
 4. Start the services:
 
    ```bash
    docker compose up --build
    ```
 
-5. Open the web app at [http://localhost:8080](http://localhost:8080). The default bind address is loopback, so other computers cannot reach it.
+5. Open the web app at [http://localhost:8080](http://localhost:8080).
 
 The backend creates the database tables at startup and creates the configured initial administrator if that username does not already exist.
 
@@ -92,7 +92,7 @@ docker compose down             # Stop services; keep the database volume
 docker compose down -v          # Stop services and delete the database volume
 ```
 
-`docker compose down -v` permanently removes the local MySQL data volume. Use it only when you intend to reset that local database.
+`docker compose down -v` permanently removes the local PostgreSQL data volume. Use it only when you intend to reset that local database.
 
 ## Configuration
 
@@ -100,9 +100,8 @@ Set values in `.env` (start from `.env.example`):
 
 | Variable | Purpose |
 | --- | --- |
-| `MYSQL_DATABASE` | Database name created by the MySQL container |
-| `MYSQL_USER`, `MYSQL_PASSWORD` | Application database credentials |
-| `MYSQL_ROOT_PASSWORD` | MySQL root password |
+| `POSTGRES_DB` | Database name created by the PostgreSQL container |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD` | Application database credentials |
 | `DATABASE_URL` | SQLAlchemy connection string; use the same app password as above |
 | `SECRET_KEY` | Secret used to sign JWT access tokens; set a long, random value |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Login token lifetime (default example: 60 minutes) |
@@ -110,14 +109,13 @@ Set values in `.env` (start from `.env.example`):
 | `CORS_ORIGINS` | Allowed browser origins, comma separated |
 | `TRUSTED_HOSTS` | Allowed Host header values |
 | `APP_ENV` | Set to `production` to require strong credentials and disable API docs |
-| `APP_BIND_ADDRESS` | Host interface for published ports; defaults to `127.0.0.1` |
 | `MAX_UPLOAD_MB` | Maximum accepted upload size (default example: 20 MB) |
 
-The application uses `.env` values inside the backend container. Do not commit real credentials or production data. `.env` is ignored by Git. Changing `MYSQL_PASSWORD` in `.env` alone does not change the password in an already initialized MySQL volume; change the MySQL account password first, then update both `MYSQL_PASSWORD` and `DATABASE_URL` and recreate the backend. Changing `MYSQL_ROOT_PASSWORD` in `.env` also does not reset an existing MySQL root account.
+The application uses `.env` values inside the backend container. Do not commit real credentials or production data. `.env` is ignored by Git. Changing `POSTGRES_PASSWORD` in `.env` alone does not change the password in an already initialized PostgreSQL volume; change the PostgreSQL account password first, then update both `POSTGRES_PASSWORD` and `DATABASE_URL` and recreate the backend.
 
-The backend and MySQL are on separate private Docker networks, and MySQL has no published host port. The backend container runs as a non-root user with a read-only filesystem. The frontend applies browser security headers and throttles login requests. Section users can search records across all sections; record reads, updates, and deletion requests remain restricted by role and section permissions.
+The backend and PostgreSQL are on separate private Docker networks. The backend container runs as a non-root user with a read-only filesystem. The frontend applies browser security headers and throttles login requests. Section users can search records across all sections; record reads, updates, and deletion requests remain restricted by role and section permissions.
 
-Production startup rejects missing or weak secrets and mismatched database credentials. Changing `ADMIN_PASSWORD` in `.env` does not change the password hash for an administrator already stored in MySQL; use the password-change flow or reset that account through a controlled database operation. Rotate any sample credentials already used by an existing installation.
+Production startup rejects missing or weak secrets and mismatched database credentials. Changing `ADMIN_PASSWORD` in `.env` does not change the password hash for an administrator already stored in PostgreSQL; use the password-change flow or reset that account through a controlled database operation. Rotate any sample credentials already used by an existing installation.
 
 ## Accounts and access
 
@@ -192,12 +190,12 @@ Vite serves the frontend at `http://localhost:5173`. The backend and database mu
 
 ## Data and deployment notes
 
-- MySQL persists in the named `mysql_data` Docker volume.
+- PostgreSQL persists in the named `postgres_data` Docker volume. Existing MySQL volume data is not copied automatically when switching database engines.
 - `seed_fake_records.sql` contains fake sample records. Inspect the script before importing; do not treat it as an official data source.
 - Existing external databases are not connected or migrated by this project. Validate source schemas, field mappings, duplicate handling, and migration results in a staging environment before importing real data.
 - The app does not verify records with an outside authority; search results reflect the data entered or uploaded into this application's database.
 - Authentication tokens are stored by the frontend in browser local storage. Content Security Policy reduces script-injection risk but does not make local storage equivalent to an HttpOnly session cookie.
-- This Compose setup does not encrypt MySQL data or backups at rest. Use encrypted host disks and encrypted backups, verify restores, and terminate public traffic at a trusted HTTPS reverse proxy before storing real identity data.
+- This Compose setup does not encrypt PostgreSQL data or backups at rest. Use encrypted host disks and encrypted backups, verify restores, and terminate public traffic at a trusted HTTPS reverse proxy before storing real identity data.
 - No application can guarantee that it will never be hacked. Keep Docker, operating systems, and dependencies patched; restrict network access; rotate credentials; and arrange an independent security review before production use.
 
 ## Checks

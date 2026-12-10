@@ -452,7 +452,7 @@ async def lifespan(app: FastAPI):
     }.items():
         if column not in district_input_columns:
             with engine.begin() as connection:
-                connection.execute(text(f"ALTER TABLE f_district_input_records ADD COLUMN `{column}` {column_type}"))
+                connection.execute(text(f"ALTER TABLE f_district_input_records ADD COLUMN {column} {column_type}"))
             district_input_columns.add(column)
     record_columns = {
         "id_number": "VARCHAR(120)",
@@ -492,10 +492,10 @@ async def lifespan(app: FastAPI):
     for column, column_type in g_record_columns.items():
         if column not in existing_g_columns:
             with engine.begin() as connection:
-                connection.execute(text(f"ALTER TABLE g_section_records ADD COLUMN `{column}` {column_type}"))
+                connection.execute(text(f"ALTER TABLE g_section_records ADD COLUMN {column} {column_type}"))
     for column in {"id_number", "application_number", "pod", "address_1", "address_2", "advocate", "state", "district", "extra_fields"} & existing_g_columns:
         with engine.begin() as connection:
-            connection.execute(text(f"ALTER TABLE g_section_records DROP COLUMN `{column}`"))
+            connection.execute(text(f"ALTER TABLE g_section_records DROP COLUMN {column}"))
     vt_record_columns = {column["name"] for column in inspect(engine).get_columns("vt_section_records")}
     for old_name, new_name, column_type in (
         ("aadhaar_no", "aadhaar_number", "VARCHAR(120) NULL"),
@@ -503,13 +503,13 @@ async def lifespan(app: FastAPI):
     ):
         if old_name in vt_record_columns and new_name not in vt_record_columns:
             with engine.begin() as connection:
-                connection.execute(text(f"ALTER TABLE vt_section_records CHANGE COLUMN `{old_name}` `{new_name}` {column_type}"))
+                connection.execute(text(f"ALTER TABLE vt_section_records RENAME COLUMN {old_name} TO {new_name}"))
             vt_record_columns.remove(old_name)
             vt_record_columns.add(new_name)
         elif old_name in vt_record_columns and new_name in vt_record_columns:
             with engine.begin() as connection:
-                connection.execute(text(f"UPDATE vt_section_records SET `{new_name}` = COALESCE(`{new_name}`, `{old_name}`)"))
-                connection.execute(text(f"ALTER TABLE vt_section_records DROP COLUMN `{old_name}`"))
+                connection.execute(text(f"UPDATE vt_section_records SET {new_name} = COALESCE({new_name}, {old_name})"))
+                connection.execute(text(f"ALTER TABLE vt_section_records DROP COLUMN {old_name}"))
             vt_record_columns.remove(old_name)
     if "nationality" not in vt_record_columns:
         with engine.begin() as connection:
@@ -517,7 +517,7 @@ async def lifespan(app: FastAPI):
     for column in ("crime_no_year", "police_station", "section_number", "case_section"):
         if column in vt_record_columns:
             with engine.begin() as connection:
-                connection.execute(text(f"ALTER TABLE vt_section_records DROP COLUMN `{column}`"))
+                connection.execute(text(f"ALTER TABLE vt_section_records DROP COLUMN {column}"))
     f_record_columns = {
         "name": "VARCHAR(250)", "aadhaar_number": "VARCHAR(120)", "reference_no": "VARCHAR(120)",
         "surname": "VARCHAR(250)", "alias": "TEXT", "gender": "VARCHAR(40)",
@@ -530,7 +530,7 @@ async def lifespan(app: FastAPI):
     existing_f_columns = {column["name"] for column in inspect(engine).get_columns("f_section_records")}
     if "id_number" in existing_f_columns and "aadhaar_number" not in existing_f_columns:
         with engine.begin() as connection:
-            connection.execute(text("ALTER TABLE f_section_records CHANGE COLUMN id_number aadhaar_number VARCHAR(120) NULL"))
+            connection.execute(text("ALTER TABLE f_section_records RENAME COLUMN id_number TO aadhaar_number"))
         existing_f_columns.remove("id_number")
         existing_f_columns.add("aadhaar_number")
     for column, column_type in f_record_columns.items():
@@ -543,7 +543,7 @@ async def lifespan(app: FastAPI):
     allowed_f_columns = set(f_record_columns) | {"record_id"}
     for column in existing_f_columns - allowed_f_columns:
         with engine.begin() as connection:
-            connection.execute(text(f"ALTER TABLE f_section_records DROP COLUMN `{column}`"))
+            connection.execute(text(f"ALTER TABLE f_section_records DROP COLUMN {column}"))
     with engine.begin() as connection:
         connection.execute(text("UPDATE verification_records SET source_application = 'intelligence_index_search' WHERE source_application IN ('job_verification', 'passport_verification')"))
         connection.execute(text("UPDATE upload_batches SET source_application = 'intelligence_index_search' WHERE source_application IN ('job_verification', 'passport_verification')"))
@@ -562,7 +562,7 @@ async def lifespan(app: FastAPI):
                 raise RuntimeError("Set a unique ADMIN_PASSWORD of at least 16 characters before first startup")
             db.add(User(username=settings.admin_username, password_hash=hash_password(settings.admin_password), role="admin", section=None))
             db.commit()
-        elif not settings.is_production and any(value.lower() in {"admin@123", "change_me", "change_root_me", "change_this_database_password", "change_this_root_password"} for value in (settings.admin_password, settings.mysql_password, settings.mysql_root_password)):
+        elif not settings.is_production and any(value.lower() in {"admin@123", "change_me", "replace_with_unique_random_password_24_chars_minimum"} for value in (settings.admin_password, settings.postgres_password)):
             print("WARNING: Replace the known administrator/database sample passwords before production use.")
     finally:
         db.close()

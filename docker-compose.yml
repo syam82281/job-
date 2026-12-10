@@ -1,22 +1,21 @@
 services:
   db:
-    image: mysql:8.4
+    image: postgres:16
     container_name: verification-db
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3306:3306"
+      - "5432:5432"
     environment:
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-verification_master}
-      MYSQL_USER: ${MYSQL_USER:-verification_app}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-verification_master}
+      POSTGRES_USER: ${POSTGRES_USER:-verification_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
-      - mysql_data:/var/lib/mysql
+      - postgres_data:/var/lib/postgresql/data
     networks:
       - data
       - db_local
     healthcheck:
-      test: ["CMD-SHELL", 'mysqladmin ping -h 127.0.0.1 -u"$${MYSQL_USER}" -p"$${MYSQL_PASSWORD}" --silent' ]
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 15
@@ -32,7 +31,7 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "${APP_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
+      - "8000:8000"
     networks:
       - edge
       - data
@@ -51,12 +50,12 @@ services:
     depends_on:
       - backend
     ports:
-      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8080}:80"
+      - "8080:80"
     networks:
       - edge
 
 volumes:
-  mysql_data:
+  postgres_data:
 
 networks:
   edge:
