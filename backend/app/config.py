@@ -30,8 +30,8 @@ class Settings(BaseSettings):
         is_placeholder = lambda value: value.strip().lower().startswith(("replace_", "replace-", "change_", "change-", "development-only"))
         if len(self.secret_key) < 32 or is_placeholder(self.secret_key):
             raise RuntimeError("SECRET_KEY must be a unique random value of at least 32 characters")
-        if self.access_token_expire_minutes < 1 or self.access_token_expire_minutes > 240:
-            raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be between 1 and 240")
+        if self.access_token_expire_minutes < 5 or self.access_token_expire_minutes > 240:
+            raise RuntimeError("ACCESS_TOKEN_EXPIRE_MINUTES must be between 5 and 240")
         if self.max_upload_mb < 1 or self.max_upload_mb > 20:
             raise RuntimeError("MAX_UPLOAD_MB must be between 1 and 20")
         if self.is_production:

@@ -89,7 +89,6 @@ async function api(path:string,token:string,options:RequestInit={}) {
   if(!(options.body instanceof FormData)&&options.body)headers.set('Content-Type','application/json')
   const response=await fetch(`${API}${path}`,{...options,headers})
   const data=await response.json().catch(()=>({detail:'Unexpected server response'}))
-  if(response.status===401&&token)window.dispatchEvent(new Event('vm:auth-expired'))
   if(!response.ok)throw new Error(data.detail||'Request failed')
   return data
 }
@@ -401,19 +400,6 @@ export default function App() {
   const [token,setToken]=useState(localStorage.getItem('vm_token')||''),[user,setUser]=useState<User|null>(null),[page,setPage]=useState('dashboard'),[authReady,setAuthReady]=useState(false),[mobileOpen,setMobileOpen]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('')
   const portal='intelligence_index_search'
   useEffect(()=>{if(!token){setAuthReady(true);return}api('/auth/me',token).then(setUser).catch(()=>{localStorage.removeItem('vm_token');localStorage.removeItem('vm_portal');setToken('');setUser(null)}).finally(()=>setAuthReady(true))},[token])
-  useEffect(()=>{
-    if(!token)return
-    const expireSession=()=>logout()
-    window.addEventListener('vm:auth-expired',expireSession)
-    let timer:number|undefined
-    try{
-      const encodedPayload=token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')
-      const payload=JSON.parse(atob(encodedPayload))
-      const expiresAt=Number(payload.exp)*1000
-      if(Number.isFinite(expiresAt))timer=window.setTimeout(expireSession,Math.max(0,expiresAt-Date.now()))
-    }catch{/* The /auth/me check below will reject malformed tokens. */}
-    return()=>{window.removeEventListener('vm:auth-expired',expireSession);if(timer!==undefined)window.clearTimeout(timer)}
-  },[token])
   function login(t:string,u:User){localStorage.setItem('vm_token',t);localStorage.setItem('vm_portal',portal);setToken(t);setUser(u);setPage('dashboard')}
   function logout(){localStorage.removeItem('vm_token');localStorage.removeItem('vm_portal');setToken('');setUser(null);setPage('dashboard')}
   function navigate(next:string){setPage(next);setMobileOpen(false);setNotice('');setError('')}
